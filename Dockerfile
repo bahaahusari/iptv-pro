@@ -1,7 +1,7 @@
 # Production Cloud Dockerfile for Pro IPTV (Firestore-backed + FastAPI + Playwright)
 # Works at $0/month on Hugging Face Spaces (2 vCPU, 16 GB RAM, port 7860, no credit card),
 # Render, Koyeb, Railway, or Oracle Cloud Always Free.
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -12,10 +12,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install minimal system tools
+# Install minimal system tools + libatomic1 (required by Playwright's bundled node driver)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies
