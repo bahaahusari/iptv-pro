@@ -1,0 +1,15 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.vscode/
+.git/
+web/
+iptv_pro.db
+iptv_pro.db-shm
+iptv_pro.db-wal
+player_requests.log
+server_logs.txt
+.env
+*.log

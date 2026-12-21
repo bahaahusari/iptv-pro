@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+httpx
+aiohttp
+requests
+beautifulsoup4
+python-multipart
+pyyaml
+alembic
+aiofiles
+playwright
+pydantic-settings
+Pillow
+webvtt-py
+cryptography

@@ -1,0 +1,28 @@
+# Python & virtualenvs
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local SQLite database & logs (Cloud Firestore is the live DB)
+iptv_pro.db
+iptv_pro.db-shm
+iptv_pro.db-wal
+player_requests.log
+server_logs.txt
+*.log
+
+# Local secrets & IDE
+.env
+.vscode/
+serviceAccountKey.json
+
+# Large local subtitle cache (auto-synced on demand)
+app/static/subtitles/*.vtt
+app/static/subtitles/*.srt
+
+# Temporary staging & cache folders
+hf-space/
+.firebase/
+debug_*.html

@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pro IPTV - Admin Login</title>
+    <!-- Outfit Font -->
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- FontAwesome Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        body {
+            font-family: 'Outfit', sans-serif;
+            background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 50%, #020617 100%);
+            min-height: 100vh;
+            color: #f8fafc;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .glass-card {
+            background: rgba(30, 41, 59, 0.45);
+            backdrop-filter: blur(24px);
+            -webkit-backdrop-filter: blur(24px);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            box-shadow: 0 20px 50px 0 rgba(0, 0, 0, 0.5);
+        }
+        .glass-input {
+            background: rgba(15, 23, 42, 0.6);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            color: #f8fafc;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        .glass-input:focus {
+            border-color: #6366f1;
+            box-shadow: 0 0 20px 0 rgba(99, 102, 241, 0.25);
+            outline: none;
+            background: rgba(15, 23, 42, 0.85);
+            transform: translateY(-1px);
+        }
+        .btn-gradient {
+            background: linear-gradient(135deg, #6366f1 0%, #a855f7 100%);
+            transition: all 0.3s ease;
+        }
+        .btn-gradient:hover {
+            box-shadow: 0 10px 25px 0 rgba(99, 102, 241, 0.4);
+            transform: translateY(-2px);
+            filter: brightness(1.1);
+        }
+        .btn-gradient:active {
+            transform: translateY(0);
+        }
+        .animate-glow {
+            animation: pulse-glow 3s infinite alternate;
+        }
+        @keyframes pulse-glow {
+            0% {
+                box-shadow: 0 0 15px rgba(99, 102, 241, 0.2);
+            }
+            100% {
+                box-shadow: 0 0 35px rgba(168, 85, 247, 0.4);
+            }
+        }
+    </style>
+</head>
+<body class="p-4">
+
+    <div class="w-full max-w-md glass-card rounded-3xl p-8 relative overflow-hidden animate-glow">
+        <!-- Background Gradient Glow Orbs -->
+        <div class="absolute -top-24 -left-24 w-48 h-48 rounded-full bg-indigo-600/20 blur-3xl pointer-events-none"></div>
+        <div class="absolute -bottom-24 -right-24 w-48 h-48 rounded-full bg-purple-600/20 blur-3xl pointer-events-none"></div>
+
+        <!-- Header -->
+        <div class="flex flex-col items-center text-center mb-8 relative z-10">
+            <div class="w-16 h-16 rounded-2xl bg-gradient-to-tr from-indigo-500 to-purple-600 flex items-center justify-center shadow-2xl shadow-indigo-500/30 mb-4 transform hover:rotate-6 transition-transform duration-300">
+                <i class="fa-solid fa-circle-play text-3xl text-white"></i>
+            </div>
+            <h1 class="text-2xl font-extrabold bg-gradient-to-r from-indigo-400 via-purple-400 to-pink-400 bg-clip-text text-transparent leading-normal">
+                Pro IPTV Server
+            </h1>
+            <p class="text-sm text-slate-400 font-medium mt-1">Dashboard Management System</p>
+        </div>
+
+        <!-- Form -->
+        <form onsubmit="handleLogin(event)" class="space-y-6 relative z-10">
+            <!-- Alert Box -->
+            <div id="alert-box" class="hidden flex items-center gap-3 px-4 py-3 rounded-xl border bg-rose-500/10 border-rose-500/20 text-rose-300 text-sm">
+                <i class="fa-solid fa-circle-exclamation text-base"></i>
+                <span id="alert-msg">Invalid administrator credentials.</span>
+            </div>
+
+            <div>
+                <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">Username</label>
+                <div class="relative">
+                    <i class="fa-solid fa-user absolute left-4 top-1/2 -translate-y-1/2 text-slate-500"></i>
+                    <input type="text" id="username" required placeholder="Enter administrator username" class="glass-input w-full pl-11 pr-4 py-3 rounded-xl text-sm font-medium">
+                </div>
+            </div>
+
+            <div>
+                <label class="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">Password</label>
+                <div class="relative">
+                    <i class="fa-solid fa-lock absolute left-4 top-1/2 -translate-y-1/2 text-slate-500"></i>
+                    <input type="password" id="password" required placeholder="••••••••" class="glass-input w-full pl-11 pr-4 py-3 rounded-xl text-sm font-medium">
+                </div>
+            </div>
+
+            <button type="submit" id="btn-submit" class="btn-gradient w-full text-white font-bold py-3.5 rounded-xl shadow-lg shadow-indigo-600/15 active:scale-[0.98] transition-all flex items-center justify-center gap-2">
+                <span>Sign In to Controller</span>
+                <i class="fa-solid fa-arrow-right text-xs"></i>
+            </button>
+        </form>
+
+        <!-- Footer Footer -->
+        <div class="mt-8 text-center text-xs text-slate-500 font-semibold uppercase tracking-widest relative z-10">
+            Secure Administrator Area Only
+        </div>
+    </div>
+
+    <script>
+        async function handleLogin(e) {
+            e.preventDefault();
+            const btn = document.getElementById('btn-submit');
+            const alertBox = document.getElementById('alert-box');
+            const alertMsg = document.getElementById('alert-msg');
+            
+            // Loading state
+            btn.disabled = true;
+            btn.innerHTML = `<i class="fa-solid fa-circle-notch animate-spin mr-2"></i>Authenticating...`;
+            alertBox.classList.add('hidden');
+
+            const payload = {
+                username: document.getElementById('username').value,
+                password: document.getElementById('password').value
+            };
+
+            try {
+                const res = await fetch('/api/admin/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                
+                const data = await res.json();
+                
+                if (res.ok) {
+                    btn.innerHTML = `<i class="fa-solid fa-check mr-2"></i>Redirecting...`;
+                    window.location.href = data.redirect || '/dashboard';
+                } else {
+                    alertMsg.innerText = data.detail || "Authentication failed.";
+                    alertBox.classList.remove('hidden');
+                    btn.disabled = false;
+                    btn.innerHTML = `<span>Sign In to Controller</span><i class="fa-solid fa-arrow-right text-xs"></i>`;
+                }
+            } catch (err) {
+                alertMsg.innerText = "Connection to server failed.";
+                alertBox.classList.remove('hidden');
+                btn.disabled = false;
+                btn.innerHTML = `<span>Sign In to Controller</span><i class="fa-solid fa-arrow-right text-xs"></i>`;
+            }
+        }
+    </script>
+</body>
+</html>

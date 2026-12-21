@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: iptv-pro-server
+    runtime: docker
+    plan: free
+    envVars:
+      - key: DB_BACKEND
+        value: firestore
+      - key: FIREBASE_PROJECT_ID
+        value: iptv-st
+      - key: PORT
+        value: "10000"

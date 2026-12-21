@@ -1,0 +1,25 @@
+{
+  "indexes": [],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "iptv_meta",
+      "fieldPath": "payload",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "iptv_movie_chunks",
+      "fieldPath": "payload",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "iptv_series_chunks",
+      "fieldPath": "payload",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "iptv_episode_chunks",
+      "fieldPath": "payload",
+      "indexes": []
+    }
+  ]
+}
