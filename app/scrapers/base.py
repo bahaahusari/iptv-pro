@@ -8,6 +8,18 @@ import httpx
 from ..core.config import settings
 
 
+def normalize_http_url(url: str) -> str:
+    """Ensures non-ASCII characters (e.g. Arabic slugs/queries) are properly RFC-3986 percent-encoded without double-encoding."""
+    if not url:
+        return url
+    from urllib.parse import urlsplit, urlunsplit, quote, unquote
+    parts = urlsplit(url.strip())
+    path = quote(unquote(parts.path), safe="/:@!$&'()*+,;=-._~")
+    # Preserve query delimiters (&, =, +) while encoding raw Arabic UTF-8 bytes
+    query = quote(unquote(parts.query), safe="=&+/:@!$'()*,;-._~")
+    return urlunsplit((parts.scheme, parts.netloc, path, query, parts.fragment))
+
+
 def is_cloudflare_challenge(status_code: int, html: str) -> bool:
     if not html:
         return status_code in (403, 503)
@@ -222,8 +234,7 @@ class BaseScraper(ABC):
              or when JS DOM rendering (`use_browser=True`) is needed.
         """
         self.check_cancelled()
-        import urllib.parse
-        url = urllib.parse.unquote(url)
+        url = normalize_http_url(url)
         host = urlparse(url).netloc.lower()
 
         # Tier 1: Fast Chrome-TLS HTTP (unless caller explicitly requested browser rendering)
