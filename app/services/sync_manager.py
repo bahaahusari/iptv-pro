@@ -15,6 +15,15 @@ class SyncManager:
         self.ended_at = None
         self.active_tasks = {}
         self.task_counter = 0
+        self.cancel_requested = False
+        self.active_scrapers = set()
+        self._last_firestore_status_push = 0.0
+
+    def register_scraper(self, scraper):
+        self.active_scrapers.add(scraper)
+
+    def unregister_scraper(self, scraper):
+        self.active_scrapers.discard(scraper)
 
     @property
     def status(self):
@@ -47,22 +56,29 @@ class SyncManager:
             self._stored_progress = val
 
     def _register_task(self, coro, name="sync") -> bool:
-        self.task_counter += 1
-        t_id = self.task_counter
-        
-        # If no active tasks are running, clear logs and start fresh metadata
+        # Single-flight guard: prevent overlapping crawler jobs from piling up on cloud instances
         active = [t for t in self.active_tasks.values() if not t['task'].done()]
-        if not active:
-            self.logs = []
-            self.started_at = datetime.now().isoformat()
-            self.ended_at = None
+        if active:
             try:
-                from app.core.config import settings
-                if settings.DB_BACKEND.lower() == "firestore":
-                    from app.db.firestore_sync import firestore_sync
-                    firestore_sync.set_bulk_sync_active(True)
+                coro.close()
             except Exception:
                 pass
+            return False
+
+        self.cancel_requested = False
+        self.task_counter += 1
+        t_id = self.task_counter
+
+        self.logs = []
+        self.started_at = datetime.now().isoformat()
+        self.ended_at = None
+        try:
+            from app.core.config import settings
+            if settings.DB_BACKEND.lower() == "firestore":
+                from app.db.firestore_sync import firestore_sync
+                firestore_sync.set_bulk_sync_active(True)
+        except Exception:
+            pass
             
         loop = asyncio.get_running_loop()
         task = loop.create_task(coro)
@@ -81,12 +97,14 @@ class SyncManager:
         if t_info:
             task = t_info['task']
             try:
-                if not task.cancelled() and task.exception():
+                if self.cancel_requested or task.cancelled():
+                    self.log(f"Task {t_info['name']} (ID: {t_id}) stopped.")
+                    self._stored_status = "idle"
+                    self.ended_at = datetime.now().isoformat()
+                elif task.exception():
                     self.log(f"Task {t_info['name']} (ID: {t_id}) failed with error: {task.exception()}")
                     self._stored_status = "failed"
-                elif task.cancelled():
-                    self.log(f"Task {t_info['name']} (ID: {t_id}) was cancelled.")
-                    self._stored_status = "failed"
+                    self.ended_at = datetime.now().isoformat()
                 else:
                     self.log(f"Task {t_info['name']} (ID: {t_id}) completed successfully.")
                     active = [t for t_id_key, t in self.active_tasks.items() if t_id_key != t_id and not t['task'].done()]
@@ -96,13 +114,15 @@ class SyncManager:
             except Exception as e:
                 self.log(f"Error handling task completion: {e}")
             finally:
+                # Prune finished tasks from active_tasks dict
+                for k in [k for k, v in list(self.active_tasks.items()) if v['task'].done()]:
+                    self.active_tasks.pop(k, None)
                 try:
                     from app.core.config import settings
                     if settings.DB_BACKEND.lower() == "firestore":
                         from app.db.firestore_sync import firestore_sync
                         import threading
-                        active_rem = [t for t_id_key, t in self.active_tasks.items() if t_id_key != t_id and not t['task'].done()]
-                        if not active_rem:
+                        if not self.active_tasks:
                             firestore_sync.set_bulk_sync_active(False)
                         threading.Thread(
                             target=firestore_sync.push_sync_status,
@@ -143,14 +163,38 @@ class SyncManager:
         )
 
     def stop_sync(self) -> bool:
+        self.cancel_requested = True
         active = [t for t in self.active_tasks.values() if not t['task'].done()]
-        if not active:
-            return False
+
+        # Forcefully abort any active scraper HTTP clients & browsers immediately
+        for sc in list(self.active_scrapers):
+            sc.cancel_requested = True
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(sc.close_browser())
+            except Exception:
+                pass
+
         for t in active:
             t['task'].cancel()
+
         self._stored_status = "idle"
+        self._stored_progress = 0
         self.ended_at = datetime.now().isoformat()
-        self.log("All active synchronization tasks cancelled by administrator.")
+        self.log("All active synchronization tasks stopped by administrator.")
+        try:
+            from app.core.config import settings
+            if settings.DB_BACKEND.lower() == "firestore":
+                from app.db.firestore_sync import firestore_sync
+                import threading
+                firestore_sync.set_bulk_sync_active(False)
+                threading.Thread(
+                    target=firestore_sync.push_sync_status,
+                    args=(self.get_status(), list(self.logs)),
+                    daemon=True,
+                ).start()
+        except Exception:
+            pass
         return True
 
     async def _pull_latest_firestore(self):
@@ -316,9 +360,9 @@ class SyncManager:
             self.log("Background synchronization completed successfully.")
             
         except asyncio.CancelledError:
-            self.status = "failed"
+            self.status = "idle"
             self.ended_at = datetime.now().isoformat()
-            self.log("Synchronization task was cancelled.")
+            self.log("Synchronization task stopped by administrator.")
         except Exception as e:
             self.status = "failed"
             self.ended_at = datetime.now().isoformat()
@@ -459,7 +503,7 @@ class SyncManager:
                     elif custom_src.type == "m3u":
                         from app.scrapers.m3u_scraper import M3UScraper
                         scraper = M3UScraper(db, source_config=custom_src, source_name=custom_src.name, log_callback=self.log)
-                        await scraper.run()
+                        await scraper.run(target_category_name=cat.name)
                 else:
                     self.log(f"Custom source '{cat.source}' is disabled or not found.")
                     self.status = "failed"
@@ -475,9 +519,9 @@ class SyncManager:
             self.log(f"Background Category sync for '{cat.name}' completed successfully.")
 
         except asyncio.CancelledError:
-            self.status = "failed"
+            self.status = "idle"
             self.ended_at = datetime.now().isoformat()
-            self.log("Category synchronization was cancelled.")
+            self.log("Category synchronization stopped by administrator.")
         except Exception as e:
             self.status = "failed"
             self.ended_at = datetime.now().isoformat()
@@ -699,9 +743,9 @@ class SyncManager:
             self.log(f"TV Series sync task finished: {synced_count} series updated.")
             
         except asyncio.CancelledError:
-            self.status = "failed"
+            self.status = "idle"
             self.ended_at = datetime.now().isoformat()
-            self.log("TV Series synchronization task was cancelled.")
+            self.log("TV Series synchronization stopped by administrator.")
         except Exception as e:
             self.status = "failed"
             self.ended_at = datetime.now().isoformat()

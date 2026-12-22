@@ -24,11 +24,13 @@ class M3UScraper(BaseScraper):
             except:
                 pass
 
-    async def run(self):
+    async def run(self, target_category_name: str = None):
+        import asyncio
         if not self.url:
             self.log("M3U source URL is empty, skipping.")
             return
 
+        self.check_cancelled()
         self.log(f"Starting sync from M3U Source: {self.url}")
         
         try:
@@ -58,8 +60,13 @@ class M3UScraper(BaseScraper):
 
         try:
             for i, ch_data in enumerate(channels):
+                self.check_cancelled()
+                if i % 50 == 0:
+                    await asyncio.sleep(0)
                 group_name = ch_data.get("group", "Other Live Channels").strip()
                 cat_name = f"{group_name} ({self.display_name})"
+                if target_category_name and cat_name.strip().lower() != target_category_name.strip().lower():
+                    continue
                 
                 cat_key = cat_name.lower()
                 if cat_key not in categories_cache:
@@ -103,10 +110,15 @@ class M3UScraper(BaseScraper):
                     self.db.commit()
 
             self.db.commit()
+        except asyncio.CancelledError:
+            self.db.rollback()
+            raise
         except Exception as e:
             self.db.rollback()
             self.log(f"DB Error during M3U import: {e}")
             raise
+        finally:
+            await self.close_browser()
         self.log(f"Successfully synchronized {imported_count} channels into database.")
 
     def parse_m3u(self, content: str) -> list:

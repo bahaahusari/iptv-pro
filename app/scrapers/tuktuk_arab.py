@@ -17,8 +17,8 @@ class TuktukArabScraper(BaseScraper):
             }
             
         try:
-            await self.init_browser()
             for cat_name, start_url in category_urls.items():
+                self.check_cancelled()
                 is_series = ("series" in cat_name.lower() or "series" in start_url.lower() or "channel" in start_url.lower())
                 
                 if is_series:

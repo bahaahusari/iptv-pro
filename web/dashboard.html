@@ -200,6 +200,10 @@
                         <span class="text-xs text-slate-500 font-medium">SYNC STATUS:</span>
                         <span id="header-sync-status"
                             class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-800 text-slate-400 border border-slate-700">Idle</span>
+                        <button id="btn-header-sync-stop" onclick="stopSynchronization()"
+                            class="hidden bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold px-3 py-1 rounded-lg shadow-lg shadow-rose-600/25 active:scale-95 transition-all duration-150">
+                            <i class="fa-solid fa-stop mr-1.5"></i>Stop Sync
+                        </button>
                     </div>
                     <div class="flex items-center gap-2">
                         <select id="clear-source"
@@ -2989,8 +2993,10 @@
                     document.getElementById('overview-sync-status').innerText = data.status.toUpperCase();
                 }
 
-                // If sync is running, check logs and show progress bar
+                // If sync is running, check logs and show progress bar + global Stop button
+                const headerStopBtn = document.getElementById('btn-header-sync-stop');
                 if (data.status === 'running') {
+                    if (headerStopBtn) headerStopBtn.classList.remove('hidden');
                     document.getElementById('btn-sync-start').classList.add('hidden');
                     document.getElementById('btn-sync-stop').classList.remove('hidden');
                     document.getElementById('sync-progress-container').classList.remove('hidden');
@@ -3000,6 +3006,7 @@
 
                     pollLogs();
                 } else {
+                    if (headerStopBtn) headerStopBtn.classList.add('hidden');
                     document.getElementById('btn-sync-start').classList.remove('hidden');
                     document.getElementById('btn-sync-stop').classList.add('hidden');
                     document.getElementById('sync-progress-container').classList.add('hidden');
@@ -3078,14 +3085,28 @@
         }
 
         async function stopSynchronization() {
+            const headerStopBtn = document.getElementById('btn-header-sync-stop');
+            const tabStopBtn = document.getElementById('btn-sync-stop');
+            if (headerStopBtn) headerStopBtn.disabled = true;
+            if (tabStopBtn) tabStopBtn.disabled = true;
+            showToast("Stopping active synchronization...", 'info');
             try {
                 const res = await fetch('/api/dashboard/sync/stop', { method: 'POST' });
                 if (res.ok) {
-                    showToast("Crawler abort signal sent.", 'info');
-                    checkSyncStatus();
+                    showToast("Synchronization stopped.", 'success');
+                    await pollLogs();
+                    await checkSyncStatus();
+                    if (window.iptvFirestore) window.iptvFirestore.clearMemoryCache();
+                    fetchStats();
+                } else {
+                    const data = await res.json().catch(() => ({}));
+                    showToast(data.error || "Could not stop sync.", 'error');
                 }
             } catch (err) {
-                showToast("Connection failed.", 'error');
+                showToast("Connection failed while stopping sync.", 'error');
+            } finally {
+                if (headerStopBtn) headerStopBtn.disabled = false;
+                if (tabStopBtn) tabStopBtn.disabled = false;
             }
         }
 

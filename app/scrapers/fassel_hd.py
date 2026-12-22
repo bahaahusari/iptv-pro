@@ -9,19 +9,6 @@ class FasselHDScraper(BaseScraper):
         super().__init__(db, source_name, log_callback)
         self.base_url = "https://www.fasel-hd.cam"
 
-    async def init_browser(self):
-        from playwright.async_api import async_playwright
-        self.playwright = await async_playwright().start()
-        self.browser = await self.playwright.chromium.launch(
-            headless=True,
-            args=['--disable-blink-features=AutomationControlled']
-        )
-        self.context = await self.browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-        await self.context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        self.page = await self.context.new_page()
-
     async def run(self, category_urls=None, max_pages=5):
         fallback_urls = {
             # Movies Categories
@@ -57,13 +44,8 @@ class FasselHDScraper(BaseScraper):
             category_urls = normalized
 
         try:
-            await self.init_browser()
-            
-            self.log("Opening FasselHD main page to clear Cloudflare protection...")
-            await self.fetch_page(self.base_url)
-            await asyncio.sleep(2)
-            
             for cat_name, base_cat_url in category_urls.items():
+                self.check_cancelled()
                 is_series = "Series" in cat_name or "مسلسلات" in cat_name
                 
                 if is_series:

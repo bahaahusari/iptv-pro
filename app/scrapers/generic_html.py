@@ -23,8 +23,44 @@ def auto_detect_items(soup, current_url):
         'contact', 'about', 'privacy', 'terms', 'dmca', 'policy', 'home', 
         'login', 'register', 'sign up', 'sign in', 'logout', 'help', 
         'faq', 'advertise', 'rss', 'sitemap', 'اتصل بنا', 'سياسة الخصوصية',
-        'من نحن', 'الرئيسية', 'شروط الاستخدام', 'تسجيل الدخول'
+        'من نحن', 'الرئيسية', 'شروط الاستخدام', 'تسجيل الدخول',
+        'الأفلام', 'المسلسلات', 'المضاف حديثًا', 'رمضان', 'انمي'
     ]
+    ignore_url_parts = [
+        '/category/', '/tag/', '/genre/', '/actor/', '/author/', '/release-year/',
+        '/page/', '?page=', '&page=', 'pagenum=', '/login', '/register',
+        '/recently/', '/movies/', '/series/'
+    ]
+
+    # Heuristic 0: Check common movie/series card containers first (Arabseed, MyCima, Shahid4u, etc.)
+    card_selectors = [
+        'div.item__contents', 'div.Block--Item', 'div.Small--Box',
+        'div.MovieItem', 'div.PostItem', 'article.post', 'div.box-item', 'div.thumbnail'
+    ]
+    for sel in card_selectors:
+        cards = soup.select(sel)
+        if len(cards) >= 4:
+            for card in cards:
+                a = card.find('a', href=True)
+                if not a:
+                    continue
+                full_link = urljoin(current_url, a['href'].strip())
+                if full_link in seen_links or any(d in full_link.lower() for d in ignore_domains):
+                    continue
+                img = card.find('img')
+                img_src = ""
+                if img:
+                    img_src = img.get('data-src') or img.get('data-lazy-src') or img.get('data-original') or img.get('src') or ""
+                    if img_src and any(x in img_src.lower() for x in ["blank.gif", "placeholder", "data:image/"]):
+                        img_src = img.get('data-src') or img.get('data-lazy-src') or img.get('data-original') or ""
+                    if img_src:
+                        img_src = urljoin(current_url, img_src.strip())
+                title = (a.get('title') or (img.get('alt') if img else '') or a.text or '').strip()
+                if len(title) > 3 and not any(kw == title.lower() for kw in ignore_text_keywords):
+                    seen_links.add(full_link)
+                    detected.append({'title': title, 'link': full_link, 'image': img_src})
+            if len(detected) >= 4:
+                return detected
 
     # Heuristic 1: Look for <a> tags with an <img> inside or nearby
     for a in soup.find_all('a', href=True):
@@ -67,8 +103,11 @@ def auto_detect_items(soup, current_url):
             if title:
                 title = title.strip()
             
-            # Filter titles that are just empty or too short, and verify we have link
-            if title and len(title) > 2 and full_link not in seen_links:
+            # Filter titles that are just empty or too short (e.g. single-letter alphabet nav), and skip nav/category URLs
+            from urllib.parse import urlparse as _up
+            path_low = _up(full_link).path.lower().rstrip('/')
+            is_nav_url = any(p in full_link.lower() for p in ignore_url_parts) or path_low in ('', '/index.php', '/index.asp')
+            if title and len(title) > 3 and not is_nav_url and full_link not in seen_links:
                 # Extra check to ensure it doesn't match ignored text
                 if not any(keyword in title.lower() for keyword in ignore_text_keywords):
                     seen_links.add(full_link)
@@ -227,11 +266,10 @@ class GenericHTMLScraper(BaseScraper):
     async def run(self, category_urls: dict, max_pages: int = 5):
         """
         category_urls: dict where key is category name and value is category listing URL.
+        Uses fast async HTTP by default (no upfront Playwright launch) and checks cancellation at every step.
         """
+        import asyncio
         self.log(f"Starting Generic Scraper '{self.config.display_name}' ({self.config.name})")
-        
-        # Initialize browser since we need to render JS or bypass bot protection
-        await self.init_browser()
         
         # Check if ruleset_yaml is provided
         rules = {}
@@ -270,6 +308,7 @@ class GenericHTMLScraper(BaseScraper):
                 pages_scraped = 0
                 
                 while current_url and pages_scraped < max_pages:
+                    self.check_cancelled()
                     self.log(f"Fetching page {pages_scraped + 1}: {current_url}")
                     
                     html_content = await self.fetch_page(current_url, wait_selector=item_sel)
@@ -345,7 +384,6 @@ class GenericHTMLScraper(BaseScraper):
                                             img_elem.get('src')
                                         )
                                         if not img_src and img_elem.get('style'):
-                                            import re
                                             bg_match = re.search(r'url\([\'"]?([^\'"\)]+)[\'"]?\)', img_elem.get('style', ''))
                                             if bg_match:
                                                 img_src = bg_match.group(1)
@@ -365,7 +403,6 @@ class GenericHTMLScraper(BaseScraper):
                                             img_elem.get('src')
                                         )
                                         if not img_src and img_elem.get('style'):
-                                            import re
                                             bg_match = re.search(r'url\([\'"]?([^\'"\)]+)[\'"]?\)', img_elem.get('style', ''))
                                             if bg_match:
                                                 img_src = bg_match.group(1)
@@ -386,7 +423,10 @@ class GenericHTMLScraper(BaseScraper):
                         self.log("No items found. Stopping category sync.")
                         break
                         
-                    for title, link, img_src in items_to_process:
+                    for idx_item, (title, link, img_src) in enumerate(items_to_process):
+                        self.check_cancelled()
+                        if idx_item % 10 == 0:
+                            await asyncio.sleep(0)
                         try:
                             # 4. Unique ID based on the landing URL
                             url_hash = hashlib.md5(link.encode('utf-8')).hexdigest()[:10]
@@ -456,9 +496,9 @@ class GenericHTMLScraper(BaseScraper):
                                     
                                     if series_hash not in processed_series_hashes:
                                         processed_series_hashes.add(series_hash)
-                                        # Now that we've added one episode, try to fetch the rest of the series
-                                        # by passing the episode link. The deeper scraper will find the 'series' link and extract everything.
-                                        await self.scrape_series_detail_episodes(link, series_id, base_title)
+                                        ep_count = self.db.query(Episode).filter(Episode.series_id == series_id).count()
+                                        if ep_count <= 1:
+                                            await self.scrape_series_detail_episodes(link, series_id, base_title)
                                         
                                 else:
                                     # Series page listing (no episode info in title)
@@ -488,8 +528,10 @@ class GenericHTMLScraper(BaseScraper):
                                         external_id=series_hash,
                                         stream_url=link
                                     )
-                                    # Fetch episodes from details page!
-                                    await self.scrape_series_detail_episodes(link, series_id, title)
+                                    # Fetch episodes from details page only if series doesn't already have episodes
+                                    ep_count = self.db.query(Episode).filter(Episode.series_id == series_id).count()
+                                    if ep_count == 0:
+                                        await self.scrape_series_detail_episodes(link, series_id, title)
                             else:
                                 # Look up year and IMDb rating for movies
                                 year_val = ""
@@ -517,6 +559,8 @@ class GenericHTMLScraper(BaseScraper):
                                     genre=cat_name.replace(" (EgyDead)", "").replace(" (CimaNow)", "").replace(" (TukCam)", "").replace(" (FasselHD)", "").replace(" (TuktukArab)", "")
                                 )
                                 
+                        except asyncio.CancelledError:
+                            raise
                         except Exception as item_err:
                             self.log(f"Error parsing listing item: {item_err}")
                     
@@ -537,6 +581,9 @@ class GenericHTMLScraper(BaseScraper):
                     else:
                         current_url = None
                         
+        except asyncio.CancelledError:
+            self.log(f"Generic HTML scraper '{self.config.display_name}' cancelled.")
+            raise
         except Exception as err:
             self.log(f"Generic HTML scraper encountered an error: {err}")
         finally:
