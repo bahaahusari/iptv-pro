@@ -56,6 +56,13 @@ class SyncManager:
             self.logs = []
             self.started_at = datetime.now().isoformat()
             self.ended_at = None
+            try:
+                from app.core.config import settings
+                if settings.DB_BACKEND.lower() == "firestore":
+                    from app.db.firestore_sync import firestore_sync
+                    firestore_sync.set_bulk_sync_active(True)
+            except Exception:
+                pass
             
         loop = asyncio.get_running_loop()
         task = loop.create_task(coro)
@@ -94,7 +101,9 @@ class SyncManager:
                     if settings.DB_BACKEND.lower() == "firestore":
                         from app.db.firestore_sync import firestore_sync
                         import threading
-                        threading.Thread(target=firestore_sync.flush_dirty, daemon=True).start()
+                        active_rem = [t for t_id_key, t in self.active_tasks.items() if t_id_key != t_id and not t['task'].done()]
+                        if not active_rem:
+                            firestore_sync.set_bulk_sync_active(False)
                         threading.Thread(
                             target=firestore_sync.push_sync_status,
                             args=(self.get_status(), list(self.logs)),
@@ -144,10 +153,19 @@ class SyncManager:
         self.log("All active synchronization tasks cancelled by administrator.")
         return True
 
+    async def _pull_latest_firestore(self):
+        try:
+            from app.core.config import settings
+            if settings.DB_BACKEND.lower() == "firestore":
+                from app.db.firestore_sync import firestore_sync
+                await asyncio.to_thread(firestore_sync.poll_remote_changes)
+        except Exception as e:
+            self.log(f"Firestore pre-sync pull skipped: {e}")
+
     async def _run_sync(self, max_pages: int, sources: list, sync_movies: bool = True, sync_series: bool = True, series_ids: list = None):
-        if series_ids:
+        await self._pull_latest_firestore()
+        if series_ids and not sync_movies:
             self.log(f"Starting background synchronization task for specific series IDs: {series_ids}")
-            db = SessionLocal()
             try:
                 self.progress = 10
                 await self._run_series_sync(series_ids)
@@ -158,9 +176,15 @@ class SyncManager:
             except Exception as e:
                 self.log(f"Sync task error: {e}")
                 self.status = "failed"
-            finally:
-                db.close()
             return
+
+        if series_ids and sync_movies:
+            self.log(f"Will sync movies first, then specific series IDs: {series_ids}")
+            # Avoid crawling all series when explicit series_ids are specified
+            sync_series_for_sources = False
+        else:
+            sync_series_for_sources = sync_series
+        sync_series = sync_series_for_sources
 
         if sources is None:
             sources = ["egydead", "tukcam", "tuktukarab"]
@@ -250,7 +274,9 @@ class SyncManager:
                                 cat_query = cat_query.filter(Category.type == "movie")
                             
                             cats = cat_query.all()
-                            category_urls = {c.name: c.target_url for c in cats if c.target_url}
+                            category_urls = {c.name: (c.target_url or custom_src.url) for c in cats if (c.target_url or custom_src.url)}
+                            if not category_urls and custom_src.url:
+                                category_urls = {custom_src.display_name or custom_src.name: custom_src.url}
                             
                             if not category_urls:
                                 self.log(f"No configured categories with target URLs found for {custom_src.display_name}, skipping.")
@@ -275,7 +301,8 @@ class SyncManager:
                     else:
                         self.log(f"Unknown or disabled source: {src}")
             
-            pass
+            if series_ids:
+                await self._run_series_sync(series_ids)
             
             # Now sync subtitles for any synced categories
             from app.db.models import Category
@@ -307,6 +334,7 @@ class SyncManager:
 
     async def _run_category_sync(self, category_id: int, max_pages: int):
         self.log(f"Starting background category sync for category ID: {category_id}")
+        await self._pull_latest_firestore()
         db = SessionLocal()
         
         try:
@@ -335,7 +363,7 @@ class SyncManager:
                         "English Series (EgyDead)": "https://egydead.ca/series-Movies",
                     },
                     "tukcam": {
-                        "Movies (TukCam)": "https://tukhd.com/category/movies/"
+                        "Movies (TukCam)": "https://tukcima.com/category/movies/"
                     },
                     "cimanow": {
                         "Arabic Movies (CimaNow)": "https://cimanow.cc/category/%d8%a7%d9%84%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%b9%d8%b1%d8%a8%d9%8a%d8%a9/",
@@ -347,10 +375,10 @@ class SyncManager:
                         "Anime Series (CimaNow)": "https://cimanow.cc/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%a7%d9%86%d9%8a%d9%85%d9%8a%d8%b4%d9%86/"
                     },
                     "tuktukarab": {
-                        "English Movies (tuktukarab)": "https://tuk.tuktukarab.cfd/category/movies-2/",
-                        "BluRay Movies (tuktukarab)": "https://tuk.tuktukarab.cfd/filtering/?category=2&quality=179",
-                        "English Series (tuktukarab)": "https://tuk.tuktukarab.cfd/channel/full-series-1/",
-                        "Netflix Series (tuktukarab)": "https://tuk.tuktukarab.cfd/channel/series-netflix-2/"
+                        "English Movies (tuktukarab)": "https://tuk.tuktukarab.store/category/movies-2/",
+                        "BluRay Movies (tuktukarab)": "https://tuk.tuktukarab.store/filtering/?category=2&quality=179",
+                        "English Series (tuktukarab)": "https://tuk.tuktukarab.store/channel/full-series-1/",
+                        "Netflix Series (tuktukarab)": "https://tuk.tuktukarab.store/channel/series-netflix-2/"
                     },
                     "fasselhd": {
                         "English Movies (FasselHD)": "https://www.fasel-hd.cam/movies",
@@ -371,18 +399,22 @@ class SyncManager:
                 src_map = mappings.get(cat.source, {})
                 target_url = src_map.get(cat.name)
                 
-                # Fallback if name was changed in dashboard
+                # Fallback if name was changed in dashboard or custom source has a base URL
                 if not target_url:
                     if cat.source == "egydead":
                         target_url = "https://egydead.ca/series-Movies" if cat.type == "series" else "https://egydead.ca/Movies"
                     elif cat.source == "cimanow":
                         target_url = "https://cimanow.cc/category/%d9%85%d8%b3%d9%84%d8%b3%d9%84%d8%a7%d8%aa-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9/" if cat.type == "series" else "https://cimanow.cc/category/%d8%a7%d9%84%d8%a7%d9%81%d9%84%d8%a7%d9%85-%d8%a7%d8%ac%d9%86%d8%a8%d9%8a%d8%a9/"
                     elif cat.source == "tuktukarab":
-                        target_url = "https://tuk.tuktukarab.cfd/channel/full-series-1/" if cat.type == "series" else "https://tuk.tuktukarab.cfd/category/movies-2/"
+                        target_url = "https://tuk.tuktukarab.store/channel/full-series-1/" if cat.type == "series" else "https://tuk.tuktukarab.store/category/movies-2/"
                     elif cat.source == "tukcam":
-                        target_url = "https://tukhd.com/category/movies/"
+                        target_url = "https://tukcima.com/category/movies/"
                     elif cat.source == "fasselhd":
                         target_url = "https://www.fasel-hd.cam/recent_series" if cat.type == "series" else "https://www.fasel-hd.cam/movies"
+                    else:
+                        custom_src_lookup = db.query(CustomSource).filter(CustomSource.name == cat.source).first()
+                        if custom_src_lookup and custom_src_lookup.url:
+                            target_url = custom_src_lookup.url
 
             if not target_url and cat.type != "live":
                 self.log(f"Error: Category '{cat.name}' does not have a configured target URL.")

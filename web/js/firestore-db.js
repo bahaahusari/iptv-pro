@@ -24,6 +24,7 @@ import {
 import { db, auth, googleProvider } from "./firebase-config.js";
 
 const DEFAULT_ADMIN_EMAILS = ["bahaa.hosary@gmail.com"];
+const DEFAULT_BACKEND_URL = "https://iptv-pro-0ek3.onrender.com";
 
 const META = "iptv_meta";
 const MOVIE_CHUNKS = "iptv_movie_chunks";
@@ -67,6 +68,7 @@ function makeJsonResponse(data, status = 200) {
 const cache = {
   state: null,
   stateFetchedAt: 0,
+  loadedVersions: {},
   categories: null,
   channels: null,
   custom_sources: null,
@@ -103,11 +105,12 @@ function trackWrite(n = 1) {
 
 export function getBackendUrl() {
   const local = (localStorage.getItem(BACKEND_URL_KEY) || "").trim().replace(/\/+$/, "");
+  const remote = (cache.settings && cache.settings.backend_url ? String(cache.settings.backend_url) : "").trim().replace(/\/+$/, "");
+  // If localStorage still holds a stale localhost URL while Firestore has a cloud HTTPS URL, prefer the cloud URL
+  if (local && (!local.includes("localhost") && !local.includes("127.0.0.1"))) return local;
+  if (remote) return remote;
   if (local) return local;
-  if (cache.settings && cache.settings.backend_url) {
-    return String(cache.settings.backend_url).trim().replace(/\/+$/, "");
-  }
-  return "";
+  return DEFAULT_BACKEND_URL;
 }
 
 export function setBackendUrl(url) {
@@ -361,6 +364,25 @@ async function ensureState(force = false) {
   }
   cache.state = st;
   cache.stateFetchedAt = Date.now();
+  // Auto-invalidate any cached collection whose version increased remotely (e.g., after cloud scraper ran)
+  const cv = st.chunk_versions || {};
+  for (const key of ["categories", "channels", "custom_sources", "sync_schedules", "users"]) {
+    if (cache[key] !== null && cache.loadedVersions[key] !== undefined && Number(cv[key] || 0) > Number(cache.loadedVersions[key] || 0)) {
+      cache[key] = null;
+    }
+  }
+  if (cache.movieChunks !== null && cache.loadedVersions.movies !== undefined && Number(cv.movies || 0) > Number(cache.loadedVersions.movies || 0)) {
+    cache.movieChunks = null;
+    cache.movieIndex = null;
+  }
+  if (cache.seriesChunks !== null && cache.loadedVersions.series !== undefined && Number(cv.series || 0) > Number(cache.loadedVersions.series || 0)) {
+    cache.seriesChunks = null;
+    cache.seriesIndex = null;
+  }
+  if (cache.episode_index !== null && cache.loadedVersions.episodes !== undefined && Number(cv.episodes || 0) > Number(cache.loadedVersions.episodes || 0)) {
+    cache.episode_index = null;
+    cache.episodeChunks.clear();
+  }
   return st;
 }
 
@@ -376,6 +398,9 @@ async function loadMetaList(docId, force = false) {
     }
   }
   cache[docId] = list;
+  if (cache.state && cache.state.chunk_versions) {
+    cache.loadedVersions[docId] = Number(cache.state.chunk_versions[docId] || 0);
+  }
   return list;
 }
 
@@ -405,6 +430,7 @@ async function saveMetaList(docId, list, extraOps = []) {
   }
 
   cache[docId] = list;
+  cache.loadedVersions[docId] = nextVer;
   cache.state = st;
   cache.stateFetchedAt = Date.now();
 
@@ -424,6 +450,11 @@ async function saveMetaList(docId, list, extraOps = []) {
     },
     { type: "set", collection: META, docId: "state", data: st },
   ]);
+
+  // Notify cloud Python worker to pull updated categories/schedules/sources/users immediately
+  if (["categories", "sync_schedules", "custom_sources", "users"].includes(docId)) {
+    tryBackendFetch("/api/dashboard/firestore/sync-now", { method: "POST" }, 5000).catch(() => {});
+  }
 }
 
 async function loadEpisodeIndex(force = false) {
@@ -438,6 +469,9 @@ async function loadEpisodeIndex(force = false) {
     }
   }
   cache.episode_index = idx;
+  if (cache.state && cache.state.chunk_versions) {
+    cache.loadedVersions.episodes = Number(cache.state.chunk_versions.episodes || 0);
+  }
   return idx;
 }
 
@@ -471,20 +505,22 @@ async function loadAllChunks(collectionName, chunkIds) {
 }
 
 async function ensureMoviesLoaded(force = false) {
-  if (!force && cache.movieChunks !== null) return cache.movieChunks;
   const st = await ensureState();
+  if (!force && cache.movieChunks !== null) return cache.movieChunks;
   const { map, idIndex } = await loadAllChunks(MOVIE_CHUNKS, st.movie_chunks || []);
   cache.movieChunks = map;
   cache.movieIndex = idIndex;
+  cache.loadedVersions.movies = Number((st.chunk_versions && st.chunk_versions.movies) || 0);
   return map;
 }
 
 async function ensureSeriesLoaded(force = false) {
-  if (!force && cache.seriesChunks !== null) return cache.seriesChunks;
   const st = await ensureState();
+  if (!force && cache.seriesChunks !== null) return cache.seriesChunks;
   const { map, idIndex } = await loadAllChunks(SERIES_CHUNKS, st.series_chunks || []);
   cache.seriesChunks = map;
   cache.seriesIndex = idIndex;
+  cache.loadedVersions.series = Number((st.chunk_versions && st.chunk_versions.series) || 0);
   return map;
 }
 
@@ -1495,9 +1531,9 @@ export async function routeApiRequest(urlStr, options = {}) {
     }
     m = /^\/api\/dashboard\/categories\/(\d+)\/sync$/.exec(path);
     if (m && method === "POST") {
-      const res = await tryBackendFetch(path, options, 10000);
+      const res = await tryBackendFetch(path, options, 30000);
       if (res) return res;
-      return makeJsonResponse({ error: "Python Backend Worker is offline. Start run.py & configure Backend Worker URL in Settings to run scrapers." }, 503);
+      return makeJsonResponse({ error: "Cloud Backend Worker did not respond (it may be waking up — wait 15s and click Refresh again)." }, 503);
     }
     m = /^\/api\/dashboard\/categories\/(\d+)$/.exec(path);
     if (m) {
@@ -1606,6 +1642,19 @@ export async function routeApiRequest(urlStr, options = {}) {
         await saveMetaList("custom_sources", list.filter((x) => Number(x.id) !== id));
         return makeJsonResponse({ message: "Custom source deleted successfully" });
       }
+    }
+
+    // --- Scheduler Info & Run Now ---
+    if (path === "/api/dashboard/scheduler/info" && method === "GET") {
+      const res = await tryBackendFetch(path, options, 6000);
+      if (res && res.ok) return res;
+      return makeJsonResponse({ timezone: "Asia/Jerusalem", current_time: "--:--", running: false });
+    }
+    m = /^\/api\/dashboard\/schedules\/(\d+)\/run$/.exec(path);
+    if (m && method === "POST") {
+      const res = await tryBackendFetch(path, options, 30000);
+      if (res) return res;
+      return makeJsonResponse({ error: "Cloud Backend Worker did not respond (it may be waking up — try again in 15s)." }, 503);
     }
 
     // --- Schedules ---
@@ -1820,10 +1869,10 @@ export async function routeApiRequest(urlStr, options = {}) {
       return makeJsonResponse({ logs: logs.slice(since), status: (fsSync && fsSync.status) || "idle", progress: (fsSync && fsSync.progress) || 0 });
     }
     if ((path === "/api/dashboard/sync" || path === "/api/dashboard/sync/stop") && method === "POST") {
-      const res = await tryBackendFetch(path, options, 10000);
+      const res = await tryBackendFetch(path, options, 30000);
       if (res) return res;
       return makeJsonResponse({
-        error: "Python Backend Worker is offline. Run `python run.py` and set its URL in Server Settings to control Playwright crawlers.",
+        error: "Cloud Backend Worker did not respond (it may be waking up — wait 15s and try again).",
       }, 503);
     }
 

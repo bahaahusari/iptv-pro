@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     FIRESTORE_FLUSH_DEBOUNCE_SECONDS: float = 2.0
     FIRESTORE_MAX_CHUNK_BYTES: int = 420000
     
+    # Cloud Worker & Scheduler settings (persisted in iptv_meta/settings)
+    BACKEND_URL: str = "https://iptv-pro-0ek3.onrender.com"
+    TIMEZONE: str = "Asia/Jerusalem"
+    ALLOWED_ADMIN_EMAILS: str = "bahaa.hosary@gmail.com"
+    
     # Scraper Settings
     USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
     DEFAULT_REFERER: str = "https://streamruby.com/"

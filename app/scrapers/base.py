@@ -34,9 +34,31 @@ class BaseScraper(ABC):
 
     async def init_browser(self):
         self.playwright = await async_playwright().start()
-        self.browser = await self.playwright.chromium.launch(headless=True)
+        launch_args = [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-default-apps",
+            "--mute-audio",
+            "--no-first-run",
+            "--renderer-process-limit=1",
+        ]
+        self.browser = await self.playwright.chromium.launch(headless=True, args=launch_args)
         self.context = await self.browser.new_context(user_agent=settings.USER_AGENT)
         self.page = await self.context.new_page()
+        # Abort heavy static media/images/fonts to cut RAM & speed up page loads on cloud containers
+        try:
+            async def _block_heavy(route):
+                if route.request.resource_type in ("image", "media", "font"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await self.page.route("**/*", _block_heavy)
+        except Exception:
+            pass
 
     async def close_browser(self):
         if self.page:
@@ -48,9 +70,29 @@ class BaseScraper(ABC):
         if self.playwright:
             try: await self.playwright.stop()
             except: pass
+        self.page = None
+        self.browser = None
+        self.context = None
+        self.playwright = None
+
+    async def _http_fallback_fetch(self, url: str) -> str:
+        import httpx
+        try:
+            headers = {
+                "User-Agent": settings.USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+            }
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, verify=False) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200 and len(resp.text) > 500:
+                    return resp.text
+        except Exception as http_err:
+            self.log(f"HTTP fallback fetch failed on {url}: {http_err}")
+        return ""
 
     async def fetch_page(self, url: str, wait_selector: str = None) -> str:
-        """Professional headless fetch reusing the browser page to bypass redirects and Cloudflare."""
+        """Professional headless fetch reusing the browser page with Docker-safe fallback."""
         import urllib.parse
         url = urllib.parse.unquote(url)
         
@@ -58,13 +100,13 @@ class BaseScraper(ABC):
         if self.browser and not self.browser.is_connected():
             self.log("Browser disconnected before navigation. Re-initializing browser...")
             await self.close_browser()
-            self.page = None
-            self.browser = None
-            self.context = None
-            self.playwright = None
             
         if not self.page:
-            await self.init_browser()
+            try:
+                await self.init_browser()
+            except Exception as init_err:
+                self.log(f"Playwright browser launch failed ({init_err}), trying direct HTTP fetch...")
+                return await self._http_fallback_fetch(url)
             
         try:
             try:
@@ -85,19 +127,11 @@ class BaseScraper(ABC):
             return content
         except Exception as e:
             self.log(f"Scrape fetch error on {url}: {e}")
-            # If the browser or page is closed/disconnected, clean them up so they are recreated on the next call
             err_str = str(e).lower()
-            if "closed" in err_str or "detached" in err_str or "not opened" in err_str or "context" in err_str:
-                self.log("Playwright browser session died. Resetting page and browser objects for self-healing...")
-                try:
-                    await self.close_browser()
-                except:
-                    pass
-                self.page = None
-                self.browser = None
-                self.context = None
-                self.playwright = None
-            return ""
+            if "closed" in err_str or "detached" in err_str or "not opened" in err_str or "context" in err_str or "crashed" in err_str:
+                self.log("Playwright browser session died. Resetting and falling back to HTTP fetch...")
+                await self.close_browser()
+            return await self._http_fallback_fetch(url)
 
     def get_or_create_category(self, name: str) -> Category:
         """Professional atomic get/create for movie categories."""

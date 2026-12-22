@@ -95,6 +95,9 @@ class SettingsSchema(BaseModel):
     port: int
     user_agent: str
     default_referer: str
+    backend_url: Optional[str] = None
+    timezone: Optional[str] = None
+    allowed_admin_emails: Optional[object] = None
 
 class CustomSourceSchema(BaseModel):
     name: str
@@ -1147,11 +1150,19 @@ async def clear_database(data: Optional[ClearRequestSchema] = None, db: Session 
 
 @router.get("/api/dashboard/settings")
 async def get_app_settings():
+    allowed_emails = [
+        e.strip().lower()
+        for e in str(settings.ALLOWED_ADMIN_EMAILS or "").split(",")
+        if e.strip()
+    ]
     return {
         "app_name": settings.APP_NAME,
         "port": settings.PORT,
         "user_agent": settings.USER_AGENT,
-        "default_referer": settings.DEFAULT_REFERER
+        "default_referer": settings.DEFAULT_REFERER,
+        "backend_url": settings.BACKEND_URL,
+        "timezone": settings.TIMEZONE,
+        "allowed_admin_emails": allowed_emails,
     }
 
 @router.post("/api/dashboard/settings")
@@ -1161,10 +1172,40 @@ async def save_app_settings(data: SettingsSchema):
     settings.PORT = data.port
     settings.USER_AGENT = data.user_agent
     settings.DEFAULT_REFERER = data.default_referer
+    if data.backend_url is not None:
+        settings.BACKEND_URL = data.backend_url
+    if data.timezone:
+        settings.TIMEZONE = data.timezone
+    if data.allowed_admin_emails is not None:
+        if isinstance(data.allowed_admin_emails, list):
+            settings.ALLOWED_ADMIN_EMAILS = ",".join(str(x).strip().lower() for x in data.allowed_admin_emails if str(x).strip())
+        else:
+            settings.ALLOWED_ADMIN_EMAILS = str(data.allowed_admin_emails)
     if settings.DB_BACKEND.lower() == "firestore":
         from app.db.firestore_sync import firestore_sync
         firestore_sync.mark_dirty({"settings"}, immediate=True)
     return {"message": "Settings saved successfully"}
+
+@router.get("/api/dashboard/scheduler/info")
+async def get_scheduler_info():
+    from app.services.scheduler import scheduler_service
+    return scheduler_service.get_clock_info()
+
+@router.post("/api/dashboard/schedules/{schedule_id}/run")
+async def run_schedule_now(schedule_id: int, db: Session = Depends(get_db)):
+    from app.db.models import SyncSchedule
+    from app.services.scheduler import scheduler_service
+    if settings.DB_BACKEND.lower() == "firestore":
+        from app.db.firestore_sync import firestore_sync
+        firestore_sync.poll_remote_changes()
+        db.expire_all()
+    sched = db.query(SyncSchedule).filter(SyncSchedule.id == schedule_id).first()
+    if not sched:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    ok = scheduler_service.trigger_schedule_obj(sched)
+    if not ok:
+        raise HTTPException(status_code=500, detail="Scheduler event loop is not initialized")
+    return {"message": f"Schedule #{schedule_id} ({sched.time} - {sched.sources}) started in background"}
 
 @router.post("/api/dashboard/firestore/sync-now")
 async def firestore_sync_now():

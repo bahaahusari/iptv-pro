@@ -6,17 +6,18 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DB_BACKEND=firestore \
-    PORT=7860 \
+    TZ=Asia/Jerusalem \
     HOST=0.0.0.0 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 WORKDIR /app
 
-# Install minimal system tools + libatomic1 (required by Playwright's bundled node driver)
+# Install minimal system tools + tzdata (for accurate scheduler timezone) + libatomic1 (Playwright node driver)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     libatomic1 \
+    tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies

@@ -991,6 +991,12 @@
 
                         <!-- Schedules List table card -->
                         <div class="glass-card rounded-2xl overflow-hidden md:col-span-2">
+                            <div class="px-6 py-3 border-b border-slate-800/80 bg-slate-950/40 flex items-center justify-between text-xs">
+                                <span class="text-slate-400 font-semibold uppercase tracking-wider">Configured Schedules</span>
+                                <span id="scheduler-clock-badge" class="font-mono text-indigo-300 bg-indigo-500/10 border border-indigo-500/20 px-2.5 py-1 rounded-lg">
+                                    <i class="fa-regular fa-clock mr-1"></i>Cloud Clock: loading...
+                                </span>
+                            </div>
                             <div class="overflow-x-auto">
                                 <table class="w-full text-left border-collapse">
                                     <thead>
@@ -2946,10 +2952,26 @@
         }
 
         // --- Sync (Crawler) Actions ---
+        let lastKnownSyncStatus = 'idle';
         async function checkSyncStatus() {
             try {
                 const res = await fetch('/api/dashboard/sync/status');
                 const data = await res.json();
+
+                // Auto-refresh Firestore catalog cache as soon as a background sync finishes!
+                if (lastKnownSyncStatus === 'running' && (data.status === 'completed' || data.status === 'failed')) {
+                    pollLogs();
+                    if (window.iptvFirestore) window.iptvFirestore.clearMemoryCache();
+                    fetchStats();
+                    fetchCategories();
+                    if (currentTab === 'movies') fetchMovies();
+                    else if (currentTab === 'series') fetchSeries();
+                    else if (currentTab === 'channels') fetchChannels();
+                    if (data.status === 'completed') {
+                        showToast("Sync completed! Catalog refreshed from Firestore.", "success");
+                    }
+                }
+                lastKnownSyncStatus = data.status;
 
                 // Update headers and widgets
                 const statusBadge = document.getElementById('header-sync-status');
@@ -3570,6 +3592,15 @@
         }
 
         async function loadSchedulesList() {
+            // Also show cloud scheduler timezone & current clock
+            fetch('/api/dashboard/scheduler/info')
+                .then(r => r.ok ? r.json() : null)
+                .then(info => {
+                    const el = document.getElementById('scheduler-clock-badge');
+                    if (el && info) {
+                        el.innerHTML = `<i class="fa-regular fa-clock mr-1"></i>${escapeHtml(info.timezone)} • ${escapeHtml(info.current_time)} ${info.running ? '(Active)' : '(Offline)'}`;
+                    }
+                }).catch(() => {});
             try {
                 const res = await fetch('/api/dashboard/schedules');
                 const list = await res.json();
@@ -3625,6 +3656,9 @@
                         </td>
                         <td class="py-3 px-6 text-center">
                             <div class="flex items-center justify-center gap-2">
+                                <button onclick="runScheduleNow(${s.id})" class="p-2 bg-emerald-500/10 hover:bg-emerald-500 text-emerald-400 hover:text-white rounded-lg border border-emerald-500/20 transition-all duration-150" title="Run Schedule Now">
+                                    <i class="fa-solid fa-play text-xs"></i>
+                                </button>
                                 <button onclick='startEditSchedule(${JSON.stringify(s).replace(/'/g, "&apos;")})' class="p-2 bg-indigo-500/10 hover:bg-indigo-500 text-indigo-400 hover:text-white rounded-lg border border-indigo-500/20 transition-all duration-150" title="Edit Schedule">
                                     <i class="fa-solid fa-pen text-xs"></i>
                                 </button>
@@ -3749,6 +3783,25 @@
                 }
             } catch (err) {
                 showToast("Connection to backend failed.", "error");
+            }
+        }
+
+        async function runScheduleNow(id) {
+            showToast("Triggering schedule on cloud server...", "info");
+            try {
+                const res = await fetch(`/api/dashboard/schedules/${id}/run`, { method: 'POST' });
+                const data = await res.json();
+                if (res.ok) {
+                    showToast(data.message || "Schedule started in background.", "success");
+                    switchTab('crawler');
+                    document.getElementById('terminal-console').innerHTML = "<div>Launching scheduled sync...</div>";
+                    lastConsoleLineCount = 0;
+                    checkSyncStatus();
+                } else {
+                    showToast(data.error || data.detail || "Failed to run schedule.", "error");
+                }
+            } catch (err) {
+                showToast("Connection error running schedule.", "error");
             }
         }
 

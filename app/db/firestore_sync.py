@@ -1,3 +1,4 @@
+import gc
 import hashlib
 import json
 import sqlite3
@@ -257,6 +258,8 @@ class FirestoreSyncEngine:
         self._poll_thread: Optional[threading.Thread] = None
         self._suppress_dirty = False
         self._is_bootstrapped = False
+        self._bulk_sync_active = False
+        self._preserved_settings_extra: Dict[str, Any] = {}
 
         # Track last-synced hashes and versions to avoid redundant writes/reads
         self._known_catalog_version: int = 0
@@ -345,6 +348,117 @@ class FirestoreSyncEngine:
             print(f"WARNING: Failed to parse {META_COLLECTION}/{doc_id}: {e}")
             return [], doc_hash
 
+    def _compute_stats_and_next_ids_sql(self) -> Tuple[Dict[str, Any], Dict[str, int]]:
+        """Computes exact overview stats and next_ids using SQL aggregates (zero RAM overhead)."""
+        assert self.engine is not None
+        with self.engine.connect() as conn:
+            movies_total = int(conn.execute(text("SELECT COUNT(*) FROM movies")).scalar() or 0)
+            series_total = int(conn.execute(text("SELECT COUNT(*) FROM series")).scalar() or 0)
+            episodes_total = int(conn.execute(text("SELECT COUNT(*) FROM episodes")).scalar() or 0)
+            channels_total = int(conn.execute(text("SELECT COUNT(*) FROM channels")).scalar() or 0)
+            categories_total = int(conn.execute(text("SELECT COUNT(*) FROM categories")).scalar() or 0)
+
+            movies_by_source: Dict[str, int] = {}
+            for src, cnt in conn.execute(text("SELECT COALESCE(source, 'unknown'), COUNT(*) FROM movies GROUP BY source")):
+                movies_by_source[str(src or "unknown")] = int(cnt)
+
+            movie_cat_counts = {
+                int(cid): int(cnt)
+                for cid, cnt in conn.execute(text("SELECT category_id, COUNT(*) FROM movies WHERE category_id IS NOT NULL GROUP BY category_id"))
+            }
+            series_cat_counts = {
+                int(cid): int(cnt)
+                for cid, cnt in conn.execute(text("SELECT category_id, COUNT(*) FROM series WHERE category_id IS NOT NULL GROUP BY category_id"))
+            }
+            channel_cat_counts = {
+                int(cid): int(cnt)
+                for cid, cnt in conn.execute(text("SELECT category_id, COUNT(*) FROM channels WHERE category_id IS NOT NULL GROUP BY category_id"))
+            }
+
+            category_counts: Dict[str, int] = {}
+            for cid, ctype in conn.execute(text("SELECT id, COALESCE(type, 'movie') FROM categories")):
+                cid_int = int(cid)
+                if ctype == "series":
+                    category_counts[str(cid_int)] = series_cat_counts.get(cid_int, 0)
+                elif ctype == "live":
+                    category_counts[str(cid_int)] = channel_cat_counts.get(cid_int, 0)
+                else:
+                    category_counts[str(cid_int)] = movie_cat_counts.get(cid_int, 0)
+
+            next_ids: Dict[str, int] = {}
+            for tbl in ALL_TABLES:
+                max_id = conn.execute(text(f'SELECT COALESCE(MAX(id), 0) FROM "{tbl}"')).scalar() or 0
+                next_ids[tbl] = int(max_id) + 1
+
+        stats = {
+            "movies_total": movies_total,
+            "movies_by_source": movies_by_source,
+            "series_total": series_total,
+            "episodes_total": episodes_total,
+            "channels_total": channels_total,
+            "categories_total": categories_total,
+            "category_counts": category_counts,
+        }
+        return stats, next_ids
+
+    def _insert_table_rows_batch(self, table: str, rows: List[Dict[str, Any]]) -> None:
+        if not rows:
+            return
+        assert self.engine is not None
+        cols = TABLE_COLUMNS[table]
+        quoted_cols = ", ".join(f'"{c}"' for c in cols)
+        placeholders = ", ".join(f":c{i}" for i in range(len(cols)))
+        insert_sql = text(f'INSERT OR REPLACE INTO "{table}" ({quoted_cols}) VALUES ({placeholders})')
+
+        prev_suppress = self._suppress_dirty
+        self._suppress_dirty = True
+        try:
+            with self.engine.begin() as conn:
+                batch_params = [{f"c{i}": r.get(col) for i, col in enumerate(cols)} for r in rows]
+                for i in range(0, len(batch_params), 500):
+                    conn.execute(insert_sql, batch_params[i : i + 500])
+        finally:
+            self._suppress_dirty = prev_suppress
+
+    def _stream_chunks_into_table(self, table: str, collection: str, chunk_ids: List[str]) -> Tuple[int, Dict[str, str]]:
+        """Streams chunk documents into SQLite a few at a time so peak RAM stays <90 MB."""
+        assert self.engine is not None
+        prev_suppress = self._suppress_dirty
+        self._suppress_dirty = True
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text(f'DELETE FROM "{table}"'))
+        finally:
+            self._suppress_dirty = prev_suppress
+
+        if not chunk_ids:
+            return 0, {}
+
+        total_rows = 0
+        hashes: Dict[str, str] = {}
+        batch_size = 4  # Keep at most 4 chunks (~1.6 MB) in RAM concurrently
+
+        def fetch_one(cid: str):
+            return cid, self.client.get_doc(collection, cid)
+
+        with ThreadPoolExecutor(max_workers=batch_size) as pool:
+            for i in range(0, len(chunk_ids), batch_size):
+                slice_ids = chunk_ids[i : i + batch_size]
+                for cid, doc in pool.map(fetch_one, slice_ids):
+                    if not doc:
+                        continue
+                    payload = doc.get("payload", "[]")
+                    hashes[f"{collection}/{cid}"] = doc.get("hash") or _sha1(payload)
+                    try:
+                        items = json.loads(payload)
+                        if isinstance(items, list) and items:
+                            self._insert_table_rows_batch(table, items)
+                            total_rows += len(items)
+                    except Exception as e:
+                        print(f"WARNING: Failed to parse {collection}/{cid}: {e}")
+        gc.collect()
+        return total_rows, hashes
+
     def _load_settings_doc(self) -> None:
         doc = self.client.get_doc(META_COLLECTION, "settings")
         if not doc:
@@ -360,6 +474,29 @@ class FirestoreSyncEngine:
             settings.USER_AGENT = str(doc["user_agent"])
         if doc.get("default_referer"):
             settings.DEFAULT_REFERER = str(doc["default_referer"])
+        if doc.get("backend_url"):
+            settings.BACKEND_URL = str(doc["backend_url"])
+        if doc.get("timezone"):
+            settings.TIMEZONE = str(doc["timezone"])
+        if doc.get("allowed_admin_emails"):
+            val = doc["allowed_admin_emails"]
+            if isinstance(val, list):
+                settings.ALLOWED_ADMIN_EMAILS = ",".join(str(x) for x in val if x)
+            else:
+                settings.ALLOWED_ADMIN_EMAILS = str(val)
+        # Preserve any extra web-side fields (e.g. backend_url, allowed_admin_emails, timezone)
+        for k, v in doc.items():
+            if k not in ("_doc_id", "version", "app_name", "port", "user_agent", "default_referer", "updated_at"):
+                self._preserved_settings_extra[k] = v
+
+    def set_bulk_sync_active(self, active: bool) -> None:
+        with self._lock:
+            self._bulk_sync_active = active
+            if not active and self._dirty_tables:
+                if self._flush_timer:
+                    self._flush_timer.cancel()
+                    self._flush_timer = None
+                threading.Thread(target=self.flush_dirty, daemon=True).start()
 
     def bootstrap_from_firestore(self) -> bool:
         """
@@ -405,25 +542,21 @@ class FirestoreSyncEngine:
                     self._replace_table_rows(t, rows)
                 settings_fut.result()
 
-            # Load chunked tables
-            series_rows, s_hashes = self._fetch_chunks_parallel(SERIES_CHUNKS_COLLECTION, series_chunks)
+            # Load chunked tables with streaming low-RAM inserts
+            series_count, s_hashes = self._stream_chunks_into_table("series", SERIES_CHUNKS_COLLECTION, series_chunks)
             self._known_doc_hashes.update(s_hashes)
-            self._replace_table_rows("series", series_rows)
 
-            movie_rows, m_hashes = self._fetch_chunks_parallel(MOVIE_CHUNKS_COLLECTION, movie_chunks)
+            movie_count, m_hashes = self._stream_chunks_into_table("movies", MOVIE_CHUNKS_COLLECTION, movie_chunks)
             self._known_doc_hashes.update(m_hashes)
-            self._replace_table_rows("movies", movie_rows)
 
-            episode_rows, e_hashes = self._fetch_chunks_parallel(EPISODE_CHUNKS_COLLECTION, episode_chunks)
+            episode_count, e_hashes = self._stream_chunks_into_table("episodes", EPISODE_CHUNKS_COLLECTION, episode_chunks)
             self._known_doc_hashes.update(e_hashes)
-            self._replace_table_rows("episodes", episode_rows)
 
             self._is_bootstrapped = True
             elapsed = time.time() - t0
             print(
                 f"INFO: Bootstrapped from Firestore ({settings.FIREBASE_PROJECT_ID}) in {elapsed:.2f}s "
-                f"[movies={len(movie_rows)}, series={len(series_rows)}, episodes={len(episode_rows)}, "
-                f"channels={len(self._read_table_rows('channels'))}, categories={len(self._read_table_rows('categories'))}]"
+                f"[movies={movie_count}, series={series_count}, episodes={episode_count}]"
             )
             return True
 
@@ -439,7 +572,8 @@ class FirestoreSyncEngine:
                 threading.Thread(target=self.flush_dirty, daemon=True).start()
                 return
             if self._flush_timer is None:
-                delay = settings.FIRESTORE_FLUSH_DEBOUNCE_SECONDS
+                # Batch longer (30s) during active crawler sync to prevent RAM spikes & save free-tier writes
+                delay = 30.0 if self._bulk_sync_active else settings.FIRESTORE_FLUSH_DEBOUNCE_SECONDS
                 self._flush_timer = threading.Timer(delay, self._timer_flush_callback)
                 self._flush_timer.daemon = True
                 self._flush_timer.start()
@@ -474,14 +608,14 @@ class FirestoreSyncEngine:
                 writes: List[Dict[str, Any]] = []
                 now_iso = _now_iso()
 
-                # Read all tables to recompute accurate overview stats & next_ids
-                all_data: Dict[str, List[Dict[str, Any]]] = {t: self._read_table_rows(t) for t in ALL_TABLES}
-                stats, next_ids = compute_stats_and_next_ids(all_data)
+                # Compute exact stats & next_ids via SQL aggregates (0 MB Python dict overhead!)
+                stats, next_ids = self._compute_stats_and_next_ids_sql()
 
-                # Singleton meta tables
+                # Singleton meta tables (read ONLY dirty tables)
                 for t in ("categories", "custom_sources", "sync_schedules", "users", "channels"):
                     if t in tables_to_flush:
-                        payload = json.dumps(all_data[t], ensure_ascii=False, separators=(",", ":"))
+                        rows = self._read_table_rows(t)
+                        payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
                         h = _sha1(payload)
                         key = f"{META_COLLECTION}/{t}"
                         if self._known_doc_hashes.get(key) != h:
@@ -492,7 +626,7 @@ class FirestoreSyncEngine:
                                 "doc_id": t,
                                 "data": {
                                     "version": self._known_chunk_versions[t],
-                                    "count": len(all_data[t]),
+                                    "count": len(rows),
                                     "hash": h,
                                     "updated_at": now_iso,
                                     "payload": payload,
@@ -500,24 +634,34 @@ class FirestoreSyncEngine:
                             })
                             self._known_doc_hashes[key] = h
 
-                # Settings doc
+                # Settings doc (preserve backend_url, timezone, allowed_admin_emails)
                 if "settings" in tables_to_flush:
                     self._known_chunk_versions["settings"] = self._known_chunk_versions.get("settings", 0) + 1
+                    allowed_emails = [
+                        e.strip().lower()
+                        for e in str(settings.ALLOWED_ADMIN_EMAILS or "").split(",")
+                        if e.strip()
+                    ]
+                    settings_data = {
+                        **self._preserved_settings_extra,
+                        "version": self._known_chunk_versions["settings"],
+                        "app_name": settings.APP_NAME,
+                        "port": settings.PORT,
+                        "user_agent": settings.USER_AGENT,
+                        "default_referer": settings.DEFAULT_REFERER,
+                        "backend_url": settings.BACKEND_URL,
+                        "timezone": settings.TIMEZONE,
+                        "allowed_admin_emails": allowed_emails or ["bahaa.hosary@gmail.com"],
+                        "updated_at": now_iso,
+                    }
                     writes.append({
                         "op": "set",
                         "collection": META_COLLECTION,
                         "doc_id": "settings",
-                        "data": {
-                            "version": self._known_chunk_versions["settings"],
-                            "app_name": settings.APP_NAME,
-                            "port": settings.PORT,
-                            "user_agent": settings.USER_AGENT,
-                            "default_referer": settings.DEFAULT_REFERER,
-                            "updated_at": now_iso,
-                        },
+                        "data": settings_data,
                     })
 
-                # Chunked tables helper
+                # Chunked tables helper (read ONLY dirty chunked tables!)
                 chunked_specs = [
                     ("movies", MOVIE_CHUNKS_COLLECTION, None),
                     ("series", SERIES_CHUNKS_COLLECTION, None),
@@ -526,7 +670,10 @@ class FirestoreSyncEngine:
                 for tbl, coll, group_key in chunked_specs:
                     if tbl not in tables_to_flush:
                         continue
-                    new_chunks = pack_rows_into_chunks(all_data[tbl], group_by_key=group_key)
+                    rows = self._read_table_rows(tbl)
+                    new_chunks = pack_rows_into_chunks(rows, group_by_key=group_key)
+                    del rows
+                    gc.collect()
                     new_ids = [ch["chunk_id"] for ch in new_chunks]
                     old_ids = list(self._known_chunk_lists.get(tbl, []))
                     changed_any = False
@@ -669,10 +816,9 @@ class FirestoreSyncEngine:
                 for tbl, coll, state_key in chunk_map:
                     if int(remote_cv.get(tbl) or 0) > self._known_chunk_versions.get(tbl, 0):
                         cids = list(state.get(state_key) or [])
-                        rows, hashes = self._fetch_chunks_parallel(coll, cids)
+                        _, hashes = self._stream_chunks_into_table(tbl, coll, cids)
                         self._known_doc_hashes.update(hashes)
                         self._known_chunk_lists[tbl] = cids
-                        self._replace_table_rows(tbl, rows)
                         self._known_chunk_versions[tbl] = int(remote_cv.get(tbl) or 0)
                         changed_tables.append(tbl)
 
