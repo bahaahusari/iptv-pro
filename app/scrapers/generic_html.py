@@ -372,7 +372,7 @@ class GenericHTMLScraper(BaseScraper):
                                     
                                 link = urljoin(current_url, link)
                                 
-                                # 3. Image
+                                # 3. Image (supports img attributes, data-bg, CSS background-image, or nested img)
                                 img_src = None
                                 if image_sel:
                                     img_elem = item.select_one(image_sel)
@@ -381,15 +381,22 @@ class GenericHTMLScraper(BaseScraper):
                                             img_elem.get('data-src') or 
                                             img_elem.get('data-lazy-src') or 
                                             img_elem.get('data-original') or 
+                                            img_elem.get('data-bg') or
+                                            img_elem.get('data-background') or
+                                            img_elem.get('data-image') or
                                             img_elem.get('src')
                                         )
                                         if not img_src and img_elem.get('style'):
                                             bg_match = re.search(r'url\([\'"]?([^\'"\)]+)[\'"]?\)', img_elem.get('style', ''))
                                             if bg_match:
                                                 img_src = bg_match.group(1)
+                                        if not img_src:
+                                            nested_img = img_elem.find('img')
+                                            if nested_img:
+                                                img_src = nested_img.get('data-src') or nested_img.get('data-lazy-src') or nested_img.get('src')
 
                                         if img_src and any(x in img_src.lower() for x in ["blank.gif", "placeholder", "data:image/"]):
-                                            alt_src = img_elem.get('data-src') or img_elem.get('data-lazy-src') or img_elem.get('data-original')
+                                            alt_src = img_elem.get('data-src') or img_elem.get('data-lazy-src') or img_elem.get('data-original') or img_elem.get('data-bg')
                                             if alt_src:
                                                 img_src = alt_src
                                 
@@ -589,7 +596,10 @@ class GenericHTMLScraper(BaseScraper):
         finally:
             await self.close_browser()
             
-        self.log(f"Generic HTML scraper '{self.config.display_name}' sync complete.")
+        self.log(
+            f"Generic HTML scraper '{self.config.display_name}' sync complete "
+            f"(+{self.added_count} new added, {self.updated_count} updated)."
+        )
 
     async def scrape_series_detail_episodes(self, series_url: str, series_id: int, base_title: str, visited_urls: set = None):
         if visited_urls is None:

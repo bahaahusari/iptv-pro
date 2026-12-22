@@ -1330,6 +1330,52 @@ async def get_custom_sources(db: Session = Depends(get_db)):
         } for s in sources
     ]
 
+def _sync_categories_with_custom_source(db: Session, source: CustomSource, old_url: str = None, old_name: str = None):
+    """Keeps Category.source and Category.target_url synchronized when a CustomSource is created or edited."""
+    from urllib.parse import urlparse, urlunparse
+
+    if old_name and old_name != source.name:
+        db.query(Category).filter(Category.source == old_name).update({Category.source: source.name})
+        db.query(Movie).filter(Movie.source == old_name).update({Movie.source: source.name})
+        db.query(Series).filter(Series.source == old_name).update({Series.source: source.name})
+        db.query(Channel).filter(Channel.source == old_name).update({Channel.source: source.name})
+
+    cats = db.query(Category).filter(Category.source == source.name).all()
+    new_url = (source.url or "").strip()
+
+    # Auto-create a default category for brand-new HTML custom sources so syncing works immediately
+    if not cats and source.type == "html" and new_url:
+        inferred_type = "series" if ("series" in new_url.lower() or "مسلسل" in (source.display_name or "")) else "movie"
+        existing_same_name = db.query(Category).filter(Category.name == source.display_name).first()
+        cat_name = source.display_name if not existing_same_name else f"{source.display_name} ({source.name})"
+        db.add(Category(
+            name=cat_name,
+            source=source.name,
+            type=inferred_type,
+            target_url=new_url,
+            sync_subtitles=0,
+        ))
+        return
+
+    if not new_url or not cats:
+        return
+
+    old_clean = (old_url or "").strip().rstrip("/")
+    new_p = urlparse(new_url)
+    new_is_root = (new_p.path.rstrip("/") == "") and not new_p.query
+
+    for cat in cats:
+        c_url = (cat.target_url or "").strip()
+        if not c_url or (old_clean and c_url.rstrip("/") == old_clean):
+            cat.target_url = new_url
+        elif len(cats) == 1 and not new_is_root:
+            cat.target_url = new_url
+        elif new_p.scheme and new_p.netloc and old_url and old_clean != new_url.rstrip("/"):
+            cp = urlparse(c_url)
+            if cp.netloc and cp.netloc.lower() != new_p.netloc.lower():
+                cat.target_url = urlunparse((new_p.scheme, new_p.netloc, cp.path, cp.params, cp.query, cp.fragment))
+
+
 @router.post("/api/dashboard/custom_sources")
 async def create_custom_source(data: CustomSourceSchema, db: Session = Depends(get_db)):
     existing = db.query(CustomSource).filter(CustomSource.name == data.name).first()
@@ -1353,6 +1399,8 @@ async def create_custom_source(data: CustomSourceSchema, db: Session = Depends(g
         enabled=1 if data.enabled else 0
     )
     db.add(source)
+    db.flush()
+    _sync_categories_with_custom_source(db, source)
     db.commit()
     db.refresh(source)
     return {"message": "Custom source created successfully", "source_id": source.id}
@@ -1363,23 +1411,28 @@ async def update_custom_source(source_id: int, data: CustomSourceSchema, db: Ses
     if not source:
         raise HTTPException(status_code=404, detail="Custom source not found")
         
+    old_url = source.url
+    old_name = source.name
+
     source.name = data.name
     source.display_name = data.display_name
     source.type = data.type
     source.url = data.url
     source.username = data.username
     source.password = data.password
-    source.item_selector = data.item_selector
-    source.title_selector = data.title_selector
-    source.link_selector = data.link_selector
-    source.image_selector = data.image_selector
-    source.next_selector = data.next_selector
+    if data.item_selector is not None or data.ruleset_yaml:
+        source.item_selector = data.item_selector
+        source.title_selector = data.title_selector
+        source.link_selector = data.link_selector
+        source.image_selector = data.image_selector
+        source.next_selector = data.next_selector
     source.ruleset_yaml = data.ruleset_yaml
     source.requires_resolver = 1 if data.requires_resolver else 0
     source.enabled = 1 if data.enabled else 0
     
+    _sync_categories_with_custom_source(db, source, old_url=old_url, old_name=old_name)
     db.commit()
-    return {"message": "Custom source updated successfully"}
+    return {"message": "Custom source and linked categories updated successfully"}
 
 @router.delete("/api/dashboard/custom_sources/{source_id}")
 async def delete_custom_source(source_id: int, db: Session = Depends(get_db)):

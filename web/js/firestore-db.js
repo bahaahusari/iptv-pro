@@ -1597,7 +1597,7 @@ export async function routeApiRequest(urlStr, options = {}) {
         return makeJsonResponse({ detail: "Custom source identifier name already exists" }, 400);
       }
       const id = nextAutoId(st, "custom_sources");
-      list.push({
+      const newSrc = {
         id,
         name: body.name,
         display_name: body.display_name,
@@ -1613,8 +1613,29 @@ export async function routeApiRequest(urlStr, options = {}) {
         ruleset_yaml: body.ruleset_yaml || null,
         requires_resolver: body.requires_resolver ? 1 : 0,
         enabled: body.enabled ? 1 : 0,
-      });
+      };
+      list.push(newSrc);
       await saveMetaList("custom_sources", list);
+
+      // Auto-create a default category for brand-new HTML custom sources so syncing works immediately
+      if (body.type === "html" && body.url) {
+        const cats = await loadMetaList("categories");
+        if (!cats.some((c) => c.source === body.name)) {
+          const catId = nextAutoId(st, "categories");
+          const inferredType = (body.url.toLowerCase().includes("series") || (body.display_name || "").includes("مسلسل")) ? "series" : "movie";
+          const catName = cats.some((c) => c.name === body.display_name) ? `${body.display_name} (${body.name})` : body.display_name;
+          cats.push({
+            id: catId,
+            name: catName,
+            source: body.name,
+            type: inferredType,
+            order: cats.length,
+            target_url: body.url,
+            sync_subtitles: 0,
+          });
+          await saveMetaList("categories", cats);
+        }
+      }
       return makeJsonResponse({ message: "Custom source created successfully", source_id: id });
     }
     m = /^\/api\/dashboard\/custom_sources\/(\d+)$/.exec(path);
@@ -1624,6 +1645,8 @@ export async function routeApiRequest(urlStr, options = {}) {
       if (method === "PUT") {
         const s = list.find((x) => Number(x.id) === id);
         if (!s) return makeJsonResponse({ detail: "Custom source not found" }, 404);
+        const oldUrl = (s.url || "").trim();
+        const newUrl = (body.url || "").trim();
         Object.assign(s, {
           name: body.name,
           display_name: body.display_name,
@@ -1636,7 +1659,38 @@ export async function routeApiRequest(urlStr, options = {}) {
           enabled: body.enabled ? 1 : 0,
         });
         await saveMetaList("custom_sources", list);
-        return makeJsonResponse({ message: "Custom source updated successfully" });
+
+        // Propagate URL change to associated categories
+        if (newUrl && oldUrl !== newUrl) {
+          const cats = await loadMetaList("categories");
+          const srcCats = cats.filter((c) => c.source === s.name);
+          let catsChanged = false;
+          try {
+            const newParsed = new URL(newUrl);
+            const newIsRoot = (newParsed.pathname.replace(/\/+$/, "") === "") && !newParsed.search;
+            const oldClean = oldUrl.replace(/\/+$/, "");
+            for (const cat of srcCats) {
+              const cUrl = (cat.target_url || "").trim();
+              if (!cUrl || (oldClean && cUrl.replace(/\/+$/, "") === oldClean)) {
+                cat.target_url = newUrl;
+                catsChanged = true;
+              } else if (srcCats.length === 1 && !newIsRoot) {
+                cat.target_url = newUrl;
+                catsChanged = true;
+              } else {
+                const cp = new URL(cUrl);
+                if (cp.host.toLowerCase() !== newParsed.host.toLowerCase()) {
+                  cp.protocol = newParsed.protocol;
+                  cp.host = newParsed.host;
+                  cat.target_url = cp.toString();
+                  catsChanged = true;
+                }
+              }
+            }
+          } catch {}
+          if (catsChanged) await saveMetaList("categories", cats);
+        }
+        return makeJsonResponse({ message: "Custom source and linked categories updated successfully" });
       }
       if (method === "DELETE") {
         await saveMetaList("custom_sources", list.filter((x) => Number(x.id) !== id));
