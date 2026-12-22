@@ -124,96 +124,40 @@ class TuktukArabScraper(BaseScraper):
 
     async def sync_movie_details(self, movie_url, title, cover, category_id, ext_id):
         from ..db.models import Movie
+        self.check_cancelled()
         external_id = f"{self.source_name}_{ext_id}"
         existing = self.db.query(Movie).filter(Movie.external_id == external_id).first()
-        
-        if existing and existing.plot and existing.genre and existing.year:
-            current_rating = existing.rating
-            if not current_rating or current_rating in ["8.0", "8", ""]:
-                real_rating = self.get_imdb_rating(existing.title or title, existing.year)
-                if real_rating and real_rating != "8.0":
-                    existing.rating = real_rating
-                    try:
-                        self.db.commit()
-                    except Exception as e:
-                        self.db.rollback()
-                        self.log(f"DB Error committing rating in tuktuk_arab: {e}")
-            
-            self.add_movie(
-                title=existing.title,
-                stream_url=movie_url,
-                thumbnail=existing.thumbnail,
-                category_id=category_id,
-                external_id=ext_id,
-                plot=existing.plot,
-                rating=existing.rating,
-                year=existing.year,
-                genre=existing.genre
-            )
-            return
 
-        self.log(f"Fetching Movie details from: {movie_url}")
-        html = await self.fetch_page(movie_url)
-        
-        fallback_plot = f"شاهد {title} اون لاين بجودة عالية."
         fallback_year = None
-        match_y = re.search(r'\b(19\d\d|20\d\d)\b', title)
+        match_y = re.search(r'\b(19\d\d|20\d\d)\b', title or '')
         if match_y:
             fallback_year = match_y.group(1)
-            
-        if not html:
+
+        if existing:
             self.add_movie(
-                title=title,
+                title=existing.title or title,
                 stream_url=movie_url,
-                thumbnail=cover,
+                thumbnail=existing.thumbnail or cover,
                 category_id=category_id,
                 external_id=ext_id,
-                plot=fallback_plot,
-                rating="8.0",
-                year=fallback_year,
-                genre=""
+                plot=existing.plot or f"شاهد {title} اون لاين بجودة عالية.",
+                rating=existing.rating or "8.0",
+                year=existing.year or fallback_year,
+                genre=existing.genre or "Movies",
             )
             return
 
-        soup = BeautifulSoup(html, 'html.parser')
-        
-        plot = ""
-        desc_el = soup.find('div', class_='story') or soup.find('p', class_='description') or soup.find('div', class_='description')
-        if desc_el:
-            plot = desc_el.text.strip()
-        if not plot:
-            plot = fallback_plot
-            
-        genres = []
-        for g_a in soup.find_all('a'):
-            g_href = g_a.get('href') or ""
-            if "/genre/" in g_href:
-                g_text = g_a.text.strip()
-                if g_text and g_text not in genres:
-                    genres.append(g_text)
-        genre = ", ".join(genres) if genres else ""
-        
-        year = fallback_year
-        for y_a in soup.find_all('a'):
-            y_href = y_a.get('href') or ""
-            if "/release-year/" in y_href:
-                y_text = y_a.text.strip()
-                if re.match(r'^\d{4}$', y_text):
-                    year = y_text
-                    break
-
-        rating = self.get_imdb_rating(title, year)
-        
+        # Ingest new movie immediately from listing card (fast import without extra 40 detail fetches/page)
         self.add_movie(
             title=title,
             stream_url=movie_url,
             thumbnail=cover,
             category_id=category_id,
             external_id=ext_id,
-            plot=plot,
-            rating=rating,
-            year=year,
-            genre=genre
+            plot=f"شاهد {title} اون لاين بجودة عالية.",
+            rating="8.0",
+            year=fallback_year,
+            genre="Movies",
         )
 
     async def sync_series_details(self, series_url, title, cover, category_id, ext_id):

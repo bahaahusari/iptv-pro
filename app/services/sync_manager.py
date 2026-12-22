@@ -347,12 +347,6 @@ class SyncManager:
             
             if series_ids:
                 await self._run_series_sync(series_ids)
-            
-            # Now sync subtitles for any synced categories
-            from app.db.models import Category
-            cats_with_subs = db.query(Category).filter(Category.sync_subtitles == 1, Category.type == "movie").all()
-            for cat in cats_with_subs:
-                await self._sync_subtitles_for_category(db, cat.id)
                 
             self.progress = 100
             self.status = "completed"
@@ -471,6 +465,7 @@ class SyncManager:
             self.progress = 10
 
             # 2. Match Scraper and Run
+            scraper = None
             if cat.source == "egydead":
                 scraper = EgyDeadScraper(db, log_callback=self.log)
                 await scraper.run(category_urls={cat.name: target_url}, max_pages=max_pages)
@@ -510,13 +505,13 @@ class SyncManager:
                     self.ended_at = datetime.now().isoformat()
                     return
 
-            # Sync subtitles for this category if enabled
-            await self._sync_subtitles_for_category(db, category_id)
-
             self.progress = 100
             self.status = "completed"
             self.ended_at = datetime.now().isoformat()
-            self.log(f"Background Category sync for '{cat.name}' completed successfully.")
+            self.log(
+                f"Background Category sync for '{cat.name}' completed successfully "
+                f"(+{getattr(scraper, 'added_count', 0)} new added, {getattr(scraper, 'updated_count', 0)} updated)."
+            )
 
         except asyncio.CancelledError:
             self.status = "idle"

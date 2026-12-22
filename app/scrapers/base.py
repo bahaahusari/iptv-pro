@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from urllib.parse import urlparse
 from sqlalchemy.orm import Session
 from ..db.models import Category, Movie
 from playwright.async_api import async_playwright
@@ -28,7 +29,6 @@ def decode_html_bytes(raw: bytes, content_type: str = "") -> str:
     ct_low = (content_type or "").lower()
     if "windows-1256" in ct_low or "cp1256" in ct_low:
         return raw.decode("windows-1256", errors="replace")
-    # Sniff meta charset inside first 2KB (common on older Arabic .asp sites like Farfesh)
     head_ascii = raw[:2048].decode("ascii", errors="ignore").lower()
     if "windows-1256" in head_ascii or "cp1256" in head_ascii:
         return raw.decode("windows-1256", errors="replace")
@@ -48,10 +48,13 @@ class BaseScraper(ABC):
         self.context = None
         self.page = None
         self.http_client: httpx.AsyncClient = None
+        self.cffi_session = None
         self.cancel_requested = False
         self.items_processed = 0
+        self.added_count = 0
+        self.updated_count = 0
+        self._browser_failed_hosts = set()
 
-        # Auto-register with sync_manager so Stop Sync can immediately abort us
         try:
             from ..services.sync_manager import sync_manager
             sync_manager.register_scraper(self)
@@ -88,6 +91,23 @@ class BaseScraper(ABC):
                 except Exception:
                     pass
 
+    async def get_cffi_session(self):
+        if self.cffi_session is None:
+            try:
+                from curl_cffi.requests import AsyncSession
+                self.cffi_session = AsyncSession(
+                    impersonate="chrome120",
+                    verify=False,
+                    timeout=15,
+                    headers={
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
+                    },
+                )
+            except Exception:
+                self.cffi_session = False
+        return self.cffi_session if self.cffi_session is not False else None
+
     async def get_http_client(self) -> httpx.AsyncClient:
         if self.http_client is None or self.http_client.is_closed:
             headers = {
@@ -104,6 +124,12 @@ class BaseScraper(ABC):
         return self.http_client
 
     async def close_http_client(self):
+        if self.cffi_session and self.cffi_session is not False:
+            try:
+                await self.cffi_session.close()
+            except Exception:
+                pass
+        self.cffi_session = None
         if self.http_client and not self.http_client.is_closed:
             try:
                 await self.http_client.aclose()
@@ -112,7 +138,7 @@ class BaseScraper(ABC):
         self.http_client = None
 
     async def init_browser(self):
-        """Lazy browser launcher (only used when explicitly requested via use_browser=True)."""
+        """Launches headless Chromium with Docker-safe low-RAM flags (just like local, safe on cloud)."""
         self.check_cancelled()
         if self.page and self.browser and self.browser.is_connected():
             return
@@ -169,54 +195,68 @@ class BaseScraper(ABC):
         except Exception:
             pass
 
+    async def http_get(self, url: str, headers: dict = None) -> tuple[int, str, dict]:
+        """Performs a fast async GET using Chrome BoringSSL TLS (curl_cffi) with httpx fallback."""
+        self.check_cancelled()
+        cffi = await self.get_cffi_session()
+        if cffi is not None:
+            resp = await cffi.get(url, headers=headers, allow_redirects=True)
+            self.check_cancelled()
+            ct = resp.headers.get("content-type", "") if resp.headers else ""
+            text = decode_html_bytes(resp.content, ct)
+            cookies = dict(cffi.cookies.items()) if hasattr(cffi.cookies, "items") else {}
+            return resp.status_code, text, cookies
+
+        client = await self.get_http_client()
+        resp = await client.get(url, headers=headers)
+        self.check_cancelled()
+        text = decode_html_bytes(resp.content, resp.headers.get("content-type", ""))
+        cookies = dict(client.cookies.items())
+        return resp.status_code, text, cookies
+
     async def fetch_page(self, url: str, wait_selector: str = None, use_browser: bool = False) -> str:
         """
-        Fast, non-blocking async HTTP fetcher (0.3s/page, 0 MB Chromium overhead).
-        Detects upstream Cloudflare anti-bot challenges immediately and fails fast
-        instead of hanging cloud containers. Falls back to Playwright only if
-        use_browser=True and not blocked by an anti-bot challenge.
+        Two-tier page fetcher:
+          1) Fast Chrome-TLS async HTTP (curl_cffi / httpx, ~0.3s/page, 0 MB Chromium RAM).
+          2) Automatic Playwright Chromium fallback (just like local) when HTTP returns 403/empty
+             or when JS DOM rendering (`use_browser=True`) is needed.
         """
         self.check_cancelled()
         import urllib.parse
         url = urllib.parse.unquote(url)
+        host = urlparse(url).netloc.lower()
 
-        # 1. Try fast async HTTP first
-        try:
-            client = await self.get_http_client()
-            resp = await client.get(url)
-            self.check_cancelled()
-            text = decode_html_bytes(resp.content, resp.headers.get("content-type", ""))
+        # Tier 1: Fast Chrome-TLS HTTP (unless caller explicitly requested browser rendering)
+        if not use_browser:
+            try:
+                status_code, text, _ = await self.http_get(url)
+                if status_code == 200 and len(text) > 400 and not is_cloudflare_challenge(status_code, text):
+                    return text
+                self.log(f"HTTP returned {status_code} on {url}, trying headless browser fallback...")
+            except asyncio.CancelledError:
+                raise
+            except Exception as http_err:
+                self.log(f"HTTP fetch warning on {url} ({http_err}), trying headless browser fallback...")
 
-            if is_cloudflare_challenge(resp.status_code, text):
-                self.log(f"Skipped {url}: upstream Cloudflare anti-bot protection active on cloud IP (HTTP {resp.status_code}).")
-                return ""
+        # Tier 2: Playwright Chromium fallback (same behavior as local, cached if host fails on cloud IP)
+        if host in self._browser_failed_hosts:
+            self.log(f"Skipping {url}: host '{host}' blocked cloud IP earlier in this sync.")
+            return ""
 
-            if resp.status_code == 200 and len(text) > 400 and not use_browser:
-                return text
-            if resp.status_code >= 400 and not use_browser:
-                self.log(f"HTTP {resp.status_code} fetching {url}")
-                return ""
-        except asyncio.CancelledError:
-            raise
-        except Exception as http_err:
-            if not use_browser:
-                self.log(f"HTTP fetch error on {url}: {http_err}")
-                return ""
-
-        # 2. Optional Playwright fallback (only when use_browser=True)
         self.check_cancelled()
         try:
             await self.init_browser()
-            await self.page.goto(url, timeout=15000, wait_until="domcontentloaded")
+            await self.page.goto(url, timeout=18000, wait_until="domcontentloaded")
             self.check_cancelled()
             if wait_selector:
                 try:
-                    await self.page.wait_for_selector(wait_selector, timeout=5000)
+                    await self.page.wait_for_selector(wait_selector, timeout=6000)
                 except Exception:
                     pass
             content = await self.page.content()
             if is_cloudflare_challenge(200, content):
-                self.log(f"Skipped {url}: upstream Cloudflare challenge detected.")
+                self._browser_failed_hosts.add(host)
+                self.log(f"Host '{host}' blocked cloud IP with interactive anti-bot page (run sync locally or use non-blocked source).")
                 return ""
             return content
         except asyncio.CancelledError:
@@ -305,6 +345,7 @@ class BaseScraper(ABC):
                     existing.genre = genre
                 if not existing.container_extension:
                     existing.container_extension = "mp4"
+                self.updated_count += 1
             else:
                 movie = Movie(
                     title=title,
@@ -320,6 +361,7 @@ class BaseScraper(ABC):
                     genre=genre,
                 )
                 self.db.add(movie)
+                self.added_count += 1
 
             self.db.commit()
             self.items_processed += 1
@@ -367,6 +409,7 @@ class BaseScraper(ABC):
                     existing.stream_url = stream_url
                 self.db.commit()
                 self.items_processed += 1
+                self.updated_count += 1
                 return existing.id
             else:
                 series = Series(
@@ -385,6 +428,7 @@ class BaseScraper(ABC):
                 self.db.commit()
                 self.db.refresh(series)
                 self.items_processed += 1
+                self.added_count += 1
                 return series.id
         except asyncio.CancelledError:
             raise
@@ -425,6 +469,7 @@ class BaseScraper(ABC):
                     existing.rating = str(rating)
                 if duration is not None:
                     existing.duration = str(duration)
+                self.updated_count += 1
             else:
                 episode = Episode(
                     series_id=series_id,
@@ -440,6 +485,7 @@ class BaseScraper(ABC):
                     container_extension="mp4",
                 )
                 self.db.add(episode)
+                self.added_count += 1
 
             self.db.commit()
             self.items_processed += 1
@@ -451,8 +497,4 @@ class BaseScraper(ABC):
             raise
 
     def get_imdb_rating(self, title: str, year: str = None) -> str:
-        """
-        Non-blocking rating default. Synchronous network requests inside async scrapers
-        freeze the FastAPI event loop and prevent Stop Sync from working.
-        """
         return "8.0"

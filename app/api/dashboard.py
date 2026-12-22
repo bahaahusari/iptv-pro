@@ -693,10 +693,6 @@ async def create_category(data: CategorySchema, db: Session = Depends(get_db)):
     db.add(cat)
     db.commit()
     db.refresh(cat)
-    
-    if cat.sync_subtitles == 1:
-        sync_manager.start_subtitle_sync(cat.id)
-        
     return {"message": "Category created successfully", "category_id": cat.id}
 
 @router.put("/api/dashboard/categories/{category_id}")
@@ -712,10 +708,6 @@ async def update_category(category_id: int, data: CategorySchema, db: Session = 
     cat.target_url = data.target_url
     cat.sync_subtitles = data.sync_subtitles
     db.commit()
-    
-    if cat.sync_subtitles == 1 and old_sync_subs != 1:
-        sync_manager.start_subtitle_sync(cat.id)
-        
     return {"message": "Category updated successfully"}
 
 @router.delete("/api/dashboard/categories/{category_id}")

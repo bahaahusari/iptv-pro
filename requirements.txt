@@ -2,6 +2,7 @@ fastapi
 uvicorn[standard]
 sqlalchemy
 httpx
+curl_cffi
 aiohttp
 requests
 beautifulsoup4
