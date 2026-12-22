@@ -512,10 +512,35 @@ class ResolverService:
         return None, {}, None
 
     def _resolve_shahied_via_http(self, url: str) -> tuple:
+        """Tries the given URL and the currently-live Shahied4u mirrors (domains rotate often)."""
+        from urllib.parse import urlparse, urlunparse
+        self._shahied_no_servers = False
+        p = urlparse(url)
+        cands = [url]
+        for host in ("shahid4u2.net", "shhed4u.net"):
+            if p.netloc.lower() != host:
+                cands.append(urlunparse((p.scheme or "https", host, p.path, p.params, p.query, p.fragment)))
+        seen = set()
+        for c in cands:
+            if c in seen:
+                continue
+            seen.add(c)
+            r = self._resolve_shahied_via_http_once(c)
+            if r[0]:
+                return r
+            if self._shahied_no_servers:
+                break
+        return None, {}, None
+
+    def _resolve_shahied_via_http_once(self, url: str) -> tuple:
         import requests, re, json
         from urllib.parse import urljoin
         try:
-            s = requests.Session()
+            try:
+                from curl_cffi import requests as creq
+                s = creq.Session(impersonate="chrome120")
+            except Exception:
+                s = requests.Session()
             s.headers.update({"User-Agent": settings.USER_AGENT})
             res = s.get(safe_url(url), timeout=12, allow_redirects=True)
             if res.status_code != 200:
@@ -541,6 +566,10 @@ class ResolverService:
 
             # 1) Modern shhed4u.net /watch/resolve flow
             ms = re.search(r"const\s+servers\s*=\s*(\[[\s\S]*?\]);", res_watch.text)
+            if ms and ms.group(1).strip() == "[]":
+                print(f"DEBUG: Shahied4u page has no servers published upstream: {watch_url}")
+                self._shahied_no_servers = True
+                return None, {}, None
             mk = re.search(r'const\s+watchResolveKey\s*=\s*"([^"]+)";', res_watch.text)
             mc = re.search(r'const\s+csrfToken\s*=\s*"([^"]+)";', res_watch.text)
             if ms and mk and mc:
@@ -873,6 +902,8 @@ class ResolverService:
                     self.cache[cache_key] = (res_url, ck, ref, time.time())
                     self.cache[url] = (res_url, ck, ref, time.time())
                     return res_url, ck, ref
+                if getattr(self, "_shahied_no_servers", False):
+                    return None, {}, None
                 
             print(f"DEBUG: Resolver CACHE MISS (bypass={bypass_cache}), starting Playwright for {url}")
             
@@ -897,7 +928,10 @@ class ResolverService:
                     return sources[0].get("file")
 
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--no-first-run", "--mute-audio"],
+                )
                 is_cimacity = "cimacity" in url
                 if is_cimacity:
                     context = browser.new_context()
@@ -1300,11 +1334,13 @@ class ResolverService:
                         page.wait_for_timeout(3000)
                         
                         # 1. Handle Navigation from episode page to watch page
-                        if "/episode/" in page.url:
+                        if "/watch/" not in page.url:
                             watch_url = page.evaluate("""() => {
                                 const link = document.querySelector('a[href*="/watch/"]');
                                 return link ? link.href : null;
                             }""")
+                            if not watch_url and "/film/" in page.url:
+                                watch_url = page.url.replace("/film/", "/watch/")
                             if watch_url:
                                 print(f"DEBUG: Shahied4u Playwright found watch URL: {watch_url.encode('ascii', 'backslashreplace').decode('ascii')}. Navigating directly...")
                                 page.goto(watch_url, timeout=25000, wait_until="domcontentloaded")
