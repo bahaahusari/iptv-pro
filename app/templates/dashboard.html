@@ -2467,16 +2467,20 @@
         }
 
         async function deleteCategory(id) {
-            if (!confirm("Are you sure you want to delete this category? Movies mapped to this category will not be deleted but will lose category relationship.")) return;
+            if (!confirm("Are you sure you want to delete this category? All movies, TV series, episodes, and channels inside this category will also be permanently deleted from the database!")) return;
             try {
                 const res = await fetch(`/api/dashboard/categories/${id}`, { method: 'DELETE' });
+                const data = await res.json().catch(() => ({}));
                 if (res.ok) {
-                    showToast("Category deleted successfully.");
+                    showToast(data.message || "Category and associated items deleted successfully.");
                     loadCategoriesList();
                     fetchCategories();
                     fetchStats();
+                    if (typeof fetchMovies === 'function') fetchMovies();
+                    if (typeof fetchSeries === 'function') fetchSeries();
+                    if (typeof fetchChannels === 'function') fetchChannels();
                 } else {
-                    showToast("Failed to delete category.", 'error');
+                    showToast(data.detail || "Failed to delete category.", 'error');
                 }
             } catch (err) {
                 showToast("Connection error.", 'error');
@@ -4172,6 +4176,9 @@
                     loadCategoriesList();
                     fetchCategories();
                     fetchStats();
+                    if (typeof fetchMovies === 'function') fetchMovies();
+                    if (typeof fetchSeries === 'function') fetchSeries();
+                    if (typeof fetchChannels === 'function') fetchChannels();
                 } else {
                     showToast(data.detail || "Error deleting selected categories.", 'error');
                 }

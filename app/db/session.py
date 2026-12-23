@@ -50,6 +50,24 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
 # --- Automatic Firestore Dirty-Table Tracking ---
+def _extract_bulk_table_name(ctx):
+    for path in (
+        ("primary_table", "name"),
+        ("mapper", "local_table", "name"),
+        ("mapper", "persist_selectable", "name"),
+        ("update_stmt", "table", "name"),
+        ("delete_stmt", "table", "name"),
+    ):
+        cur = ctx
+        for attr in path:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                break
+        if isinstance(cur, str):
+            return cur
+    return None
+
+
 if settings.DB_BACKEND.lower() == "firestore":
     @event.listens_for(Session, "before_flush")
     def _track_orm_dirty(session, flush_context, instances):
@@ -62,16 +80,28 @@ if settings.DB_BACKEND.lower() == "firestore":
     @event.listens_for(Session, "after_bulk_delete")
     def _track_bulk_delete(delete_context):
         dirty = delete_context.session.info.setdefault("dirty_tables", set())
-        tbl = getattr(delete_context.primary_table, "name", None)
+        tbl = _extract_bulk_table_name(delete_context)
         if tbl in ALL_TABLES:
             dirty.add(tbl)
 
     @event.listens_for(Session, "after_bulk_update")
     def _track_bulk_update(update_context):
         dirty = update_context.session.info.setdefault("dirty_tables", set())
-        tbl = getattr(update_context.primary_table, "name", None)
+        tbl = _extract_bulk_table_name(update_context)
         if tbl in ALL_TABLES:
             dirty.add(tbl)
+
+    @event.listens_for(Session, "do_orm_execute")
+    def _track_core_dml(orm_execute_state):
+        if orm_execute_state.is_delete or orm_execute_state.is_update or orm_execute_state.is_insert:
+            tbl = getattr(getattr(orm_execute_state.statement, "table", None), "name", None)
+            if not tbl:
+                for m in getattr(orm_execute_state, "all_mappers", ()) or ():
+                    t_name = getattr(getattr(m, "local_table", None), "name", None)
+                    if t_name in ALL_TABLES:
+                        orm_execute_state.session.info.setdefault("dirty_tables", set()).add(t_name)
+            elif tbl in ALL_TABLES:
+                orm_execute_state.session.info.setdefault("dirty_tables", set()).add(tbl)
 
     @event.listens_for(Session, "after_commit")
     def _flush_to_firestore_after_commit(session):

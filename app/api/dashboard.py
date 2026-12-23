@@ -710,39 +710,99 @@ async def update_category(category_id: int, data: CategorySchema, db: Session = 
     db.commit()
     return {"message": "Category updated successfully"}
 
+def _delete_categories_and_children(db: Session, category_ids: list[int]) -> dict:
+    """Deletes categories and bulk-deletes all associated movies, series, episodes, and channels (plus any orphaned items)."""
+    cat_ids = [int(cid) for cid in category_ids if cid is not None]
+    if not cat_ids:
+        return {"categories": 0, "movies": 0, "series": 0, "episodes": 0, "channels": 0}
+
+    series_ids = [
+        sid for (sid,) in db.query(Series.id).filter(Series.category_id.in_(cat_ids)).all()
+    ]
+    deleted_episodes = 0
+    if series_ids:
+        deleted_episodes += db.query(Episode).filter(Episode.series_id.in_(series_ids)).delete(synchronize_session=False)
+
+    deleted_series = db.query(Series).filter(Series.category_id.in_(cat_ids)).delete(synchronize_session=False)
+    deleted_movies = db.query(Movie).filter(Movie.category_id.in_(cat_ids)).delete(synchronize_session=False)
+    deleted_channels = db.query(Channel).filter(Channel.category_id.in_(cat_ids)).delete(synchronize_session=False)
+    deleted_cats = db.query(Category).filter(Category.id.in_(cat_ids)).delete(synchronize_session=False)
+
+    # Also sweep any orphaned items whose category_id or series_id no longer exists
+    valid_cat_subq = db.query(Category.id)
+    deleted_movies += db.query(Movie).filter(
+        Movie.category_id.isnot(None), ~Movie.category_id.in_(valid_cat_subq)
+    ).delete(synchronize_session=False)
+    orphan_series_ids = [
+        sid for (sid,) in db.query(Series.id).filter(
+            Series.category_id.isnot(None), ~Series.category_id.in_(valid_cat_subq)
+        ).all()
+    ]
+    if orphan_series_ids:
+        deleted_episodes += db.query(Episode).filter(Episode.series_id.in_(orphan_series_ids)).delete(synchronize_session=False)
+        deleted_series += db.query(Series).filter(Series.id.in_(orphan_series_ids)).delete(synchronize_session=False)
+    deleted_episodes += db.query(Episode).filter(
+        ~Episode.series_id.in_(db.query(Series.id))
+    ).delete(synchronize_session=False)
+    deleted_channels += db.query(Channel).filter(
+        Channel.category_id.isnot(None), ~Channel.category_id.in_(valid_cat_subq)
+    ).delete(synchronize_session=False)
+
+    dirty_tables = {"categories"}
+    if deleted_movies:
+        dirty_tables.add("movies")
+    if deleted_series:
+        dirty_tables.add("series")
+    if deleted_episodes:
+        dirty_tables.add("episodes")
+    if deleted_channels:
+        dirty_tables.add("channels")
+    db.info.setdefault("dirty_tables", set()).update(dirty_tables)
+
+    db.commit()
+
+    if settings.DB_BACKEND.lower() == "firestore":
+        from ..db.firestore_sync import firestore_sync
+        firestore_sync.mark_dirty(dirty_tables, immediate=True)
+
+    return {
+        "categories": deleted_cats,
+        "movies": deleted_movies,
+        "series": deleted_series,
+        "episodes": deleted_episodes,
+        "channels": deleted_channels,
+    }
+
+
 @router.delete("/api/dashboard/categories/{category_id}")
 async def delete_category(category_id: int, db: Session = Depends(get_db)):
     cat = db.query(Category).filter(Category.id == category_id).first()
     if not cat:
         raise HTTPException(status_code=404, detail="Category not found")
-        
-    # Delete all associated movies, channels, and series (and episodes)
-    db.query(Movie).filter(Movie.category_id == category_id).delete(synchronize_session=False)
-    db.query(Channel).filter(Channel.category_id == category_id).delete(synchronize_session=False)
-    
-    series_list = db.query(Series).filter(Series.category_id == category_id).all()
-    for s in series_list:
-        db.delete(s)
-        
-    db.delete(cat)
-    db.commit()
-    return {"message": "Category and all its associated movies, series, episodes, and channels deleted successfully"}
+
+    cat_name = cat.name
+    counts = _delete_categories_and_children(db, [category_id])
+    return {
+        "message": (
+            f"Deleted category '{cat_name}' along with {counts['movies']} movies, "
+            f"{counts['series']} series ({counts['episodes']} episodes), and {counts['channels']} channels."
+        ),
+        "deleted": counts,
+    }
 
 @router.post("/api/dashboard/categories/bulk-delete")
 async def bulk_delete_categories(data: BulkDeleteSchema, db: Session = Depends(get_db)):
     if not data.ids:
         return {"message": "No categories selected"}
-        
-    db.query(Movie).filter(Movie.category_id.in_(data.ids)).delete(synchronize_session=False)
-    db.query(Channel).filter(Channel.category_id.in_(data.ids)).delete(synchronize_session=False)
-    
-    series_list = db.query(Series).filter(Series.category_id.in_(data.ids)).all()
-    for s in series_list:
-        db.delete(s)
-        
-    db.query(Category).filter(Category.id.in_(data.ids)).delete(synchronize_session=False)
-    db.commit()
-    return {"message": f"Successfully deleted {len(data.ids)} categories and all their associated movies, series, episodes, and channels"}
+
+    counts = _delete_categories_and_children(db, data.ids)
+    return {
+        "message": (
+            f"Deleted {counts['categories']} categories along with {counts['movies']} movies, "
+            f"{counts['series']} series ({counts['episodes']} episodes), and {counts['channels']} channels."
+        ),
+        "deleted": counts,
+    }
 
 @router.get("/api/dashboard/series/list")
 async def get_all_series_list(db: Session = Depends(get_db)):
@@ -975,20 +1035,29 @@ async def delete_series(series_id: int, db: Session = Depends(get_db)):
     series_item = db.query(Series).filter(Series.id == series_id).first()
     if not series_item:
         raise HTTPException(status_code=404, detail="Series not found")
-    # episodes will be deleted automatically due to cascade="all, delete-orphan"
-    db.delete(series_item)
+    ep_del = db.query(Episode).filter(Episode.series_id == series_id).delete(synchronize_session=False)
+    db.query(Series).filter(Series.id == series_id).delete(synchronize_session=False)
+    dirty = {"series"} | ({"episodes"} if ep_del else set())
+    db.info.setdefault("dirty_tables", set()).update(dirty)
     db.commit()
+    if settings.DB_BACKEND.lower() == "firestore":
+        from ..db.firestore_sync import firestore_sync
+        firestore_sync.mark_dirty(dirty, immediate=True)
     return {"message": "Series and all its episodes deleted successfully"}
 
 @router.post("/api/dashboard/series/bulk-delete")
 async def bulk_delete_series(data: BulkDeleteSchema, db: Session = Depends(get_db)):
     if not data.ids:
         return {"message": "No series selected"}
-    series_list = db.query(Series).filter(Series.id.in_(data.ids)).all()
-    for s in series_list:
-        db.delete(s)
+    ep_del = db.query(Episode).filter(Episode.series_id.in_(data.ids)).delete(synchronize_session=False)
+    s_del = db.query(Series).filter(Series.id.in_(data.ids)).delete(synchronize_session=False)
+    dirty = {"series"} | ({"episodes"} if ep_del else set())
+    db.info.setdefault("dirty_tables", set()).update(dirty)
     db.commit()
-    return {"message": f"Successfully deleted {len(data.ids)} TV series and all their episodes"}
+    if settings.DB_BACKEND.lower() == "firestore":
+        from ..db.firestore_sync import firestore_sync
+        firestore_sync.mark_dirty(dirty, immediate=True)
+    return {"message": f"Successfully deleted {s_del} TV series and all their episodes"}
 
 @router.post("/api/dashboard/series/{series_id}/sync")
 async def sync_single_series_endpoint(series_id: int, db: Session = Depends(get_db)):

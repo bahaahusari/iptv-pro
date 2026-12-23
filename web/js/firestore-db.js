@@ -415,7 +415,12 @@ async function saveMetaList(docId, list, extraOps = []) {
 
   // Keep stats accurate for categories & channels
   if (docId === "categories") {
-    st.stats = { ...(st.stats || {}), categories_total: list.length };
+    const validIds = new Set(list.map((c) => String(c.id)));
+    const prevCounts = { ...((st.stats && st.stats.category_counts) || {}) };
+    for (const k of Object.keys(prevCounts)) {
+      if (!validIds.has(k)) delete prevCounts[k];
+    }
+    st.stats = { ...(st.stats || {}), categories_total: list.length, category_counts: prevCounts };
   }
   if (docId === "channels") {
     st.stats = { ...(st.stats || {}), channels_total: list.length };
@@ -1304,22 +1309,37 @@ async function handleGetChannels(params) {
 async function handleDeleteCategories(catIds) {
   const catIdSet = new Set(catIds.map(Number));
   const categories = await loadMetaList("categories");
+  const remCats = categories.filter((c) => !catIdSet.has(Number(c.id)));
+  const validCatIds = new Set(remCats.map((c) => Number(c.id)));
+
   const channels = await loadMetaList("channels");
   await ensureMoviesLoaded();
   await ensureSeriesLoaded();
 
-  const movieIdsToDel = getAllCachedMovies().filter((m) => catIdSet.has(Number(m.category_id))).map((m) => m.id);
-  const seriesIdsToDel = getAllCachedSeries().filter((s) => catIdSet.has(Number(s.category_id))).map((s) => s.id);
+  const movieIdsToDel = getAllCachedMovies()
+    .filter((m) => catIdSet.has(Number(m.category_id)) || (m.category_id != null && !validCatIds.has(Number(m.category_id))))
+    .map((m) => m.id);
+  const seriesIdsToDel = getAllCachedSeries()
+    .filter((s) => catIdSet.has(Number(s.category_id)) || (s.category_id != null && !validCatIds.has(Number(s.category_id))))
+    .map((s) => s.id);
 
   if (movieIdsToDel.length) await handleDeleteMoviesByIds(movieIdsToDel);
   if (seriesIdsToDel.length) await handleDeleteSeriesByIds(seriesIdsToDel);
 
-  const remChannels = channels.filter((ch) => !catIdSet.has(Number(ch.category_id)));
-  if (remChannels.length !== channels.length) await saveMetaList("channels", remChannels);
+  const remChannels = channels.filter(
+    (ch) => !catIdSet.has(Number(ch.category_id)) && (ch.category_id == null || validCatIds.has(Number(ch.category_id)))
+  );
+  const deletedChannels = channels.length - remChannels.length;
+  if (deletedChannels > 0) await saveMetaList("channels", remChannels);
 
-  const remCats = categories.filter((c) => !catIdSet.has(Number(c.id)));
   await saveMetaList("categories", remCats);
-  return makeJsonResponse({ message: `Deleted ${catIdSet.size} category(ies) and associated items.` });
+
+  // Also trigger backend poll/sync if Python backend is reachable so its SQLite cache updates immediately
+  tryBackendFetch("/api/dashboard/firestore/sync-now", { method: "POST" }, 4000).catch(() => {});
+
+  return makeJsonResponse({
+    message: `Deleted ${catIdSet.size} category(ies) along with ${movieIdsToDel.length} movies, ${seriesIdsToDel.length} series, and ${deletedChannels} channels.`,
+  });
 }
 
 async function handleClearDatabase(body) {
