@@ -165,8 +165,10 @@ class ResolverService:
             new_host = None
             if "tuktukarab.cfd" in host:
                 new_host = "tuk.tuktukarab.store"
-            elif host in ("tukhd.com", "www.tukhd.com", "tuk.cam", "www.tuk.cam"):
+            elif host in ("tukhd.com", "www.tukhd.com", "tukhd.cam", "www.tukhd.cam", "tuk.cam", "www.tuk.cam"):
                 new_host = "tukcima.com"
+            elif any(x in host for x in ("asd.ink", "asd.homes", "arabseed")):
+                new_host = "myseed.sbs"
             elif any(x in host for x in ("shahiied4u", "shahied4u", "shahid4u", "shaheed4u", "sh4u")):
                 new_host = "shhed4u.net"
             if new_host:
@@ -231,9 +233,15 @@ class ResolverService:
             if res.status_code != 200:
                 return None, {}, None
             final_embed = res.url
+            m_md5 = re.search(r"(/pass_md5/[^'\"\s]+)", res.text)
+            if not m_md5 and "/d/" in final_embed:
+                e_url = final_embed.replace("/d/", "/e/", 1)
+                res = s.get(safe_url(e_url), headers={"Referer": final_embed}, timeout=12, allow_redirects=True)
+                if res.status_code == 200:
+                    final_embed = res.url
+                    m_md5 = re.search(r"(/pass_md5/[^'\"\s]+)", res.text)
             parsed = urlparse(final_embed)
             origin = f"{parsed.scheme}://{parsed.netloc}"
-            m_md5 = re.search(r"(/pass_md5/[^'\"\s]+)", res.text)
             if not m_md5:
                 return None, {}, None
             pass_path = m_md5.group(1)
@@ -509,6 +517,164 @@ class ResolverService:
                     return res_url, ck, ref
         except Exception as e:
             print(f"DEBUG: _resolve_tuk_via_http error: {e}")
+        return None, {}, None
+
+    def _resolve_arabseed_via_http(self, url: str) -> tuple:
+        """Fast pure-HTTP resolver for myseed.sbs / asd.ink / Arabseed (prefers 1080p/720p direct MP4 gateway)."""
+        import requests, re, base64, html as html_mod
+        from urllib.parse import urljoin, urlparse, parse_qs
+        try:
+            try:
+                from curl_cffi import requests as creq
+                s = creq.Session(impersonate="chrome120")
+            except Exception:
+                s = requests.Session()
+            s.headers.update({"User-Agent": settings.USER_AGENT})
+
+            target_watch = url if "/watch" in url else url.rstrip("/") + "/watch/"
+            rw = s.get(safe_url(target_watch), timeout=12, allow_redirects=True)
+            if rw.status_code == 404 and "/watch" not in url:
+                rd = s.get(safe_url(url), timeout=12, allow_redirects=True)
+                if rd.status_code == 200:
+                    mw = re.search(r'href=["\']([^"\']*/watch/?)["\']', rd.text, re.IGNORECASE)
+                    if mw:
+                        rw = s.get(safe_url(urljoin(rd.url, mw.group(1))), headers={"Referer": rd.url}, timeout=12, allow_redirects=True)
+            if rw.status_code == 404 or rw.status_code >= 500:
+                return "UPSTREAM_ERROR", {}, None
+            if rw.status_code != 200:
+                return None, {}, None
+
+            watch_url = rw.url
+            wp = urlparse(watch_url)
+            home_origin = f"{wp.scheme}://{wp.netloc}"
+            home_url = f"{home_origin}/"
+
+            m_csrf = re.search(r'csrf__token["\']\s*:\s*["\']([^"\']+)["\']', rw.text)
+            m_pid = re.search(r'psot_id["\']\s*:\s*["\'](\d+)["\']', rw.text) or re.search(r'data-post=["\'](\d+)["\']', rw.text)
+            csrf = m_csrf.group(1) if m_csrf else None
+            post_id = m_pid.group(1) if m_pid else None
+
+            quals = sorted({int(q) for q in re.findall(r'data-quality=["\'](\d+)["\']', rw.text) if q.isdigit()}, reverse=True)
+            if not quals:
+                quals = [1080, 720, 480]
+
+            candidate_links = []
+
+            # 1) Request highest-quality direct server (1080p -> 720p -> 480p, server=0) via AJAX
+            if csrf and post_id:
+                ajax_watch_ep = urljoin(home_url, "get__watch__server/")
+                for q in quals:
+                    try:
+                        rj = s.post(
+                            ajax_watch_ep,
+                            data={"post_id": post_id, "quality": str(q), "server": "0", "csrf_token": csrf},
+                            headers={
+                                "Referer": watch_url,
+                                "Origin": home_origin,
+                                "X-Requested-With": "XMLHttpRequest",
+                                "Accept": "application/json, text/javascript, */*; q=0.01",
+                            },
+                            timeout=8,
+                        )
+                        if rj.status_code == 200:
+                            jd = rj.json() or {}
+                            srv_link = (jd.get("server") or "").strip()
+                            if jd.get("type") == "success" and srv_link and srv_link not in candidate_links:
+                                candidate_links.append(srv_link)
+                                break
+                    except Exception:
+                        pass
+
+            # 2) Collect initial HTML server links (excluding poster/upload images)
+            for dl in re.findall(r'data-link=["\']([^"\']+)["\']', rw.text, re.IGNORECASE):
+                dl_clean = html_mod.unescape(dl).strip()
+                if not dl_clean or "/wp-content/" in dl_clean or any(dl_clean.lower().endswith(ext) for ext in (".webp", ".jpg", ".jpeg", ".png")):
+                    continue
+                if dl_clean not in candidate_links:
+                    candidate_links.append(dl_clean)
+
+            # 3) Also fetch backup servers (1..3) via AJAX if needed later
+            if csrf and post_id and len(candidate_links) < 2:
+                ajax_watch_ep = urljoin(home_url, "get__watch__server/")
+                best_q = str(quals[0])
+                for srv_idx in ("1", "2", "3"):
+                    try:
+                        rj = s.post(
+                            ajax_watch_ep,
+                            data={"post_id": post_id, "quality": best_q, "server": srv_idx, "csrf_token": csrf},
+                            headers={"Referer": watch_url, "Origin": home_origin, "X-Requested-With": "XMLHttpRequest"},
+                            timeout=6,
+                        )
+                        if rj.status_code == 200:
+                            srv_link = ((rj.json() or {}).get("server") or "").strip()
+                            if srv_link and srv_link not in candidate_links:
+                                candidate_links.append(srv_link)
+                    except Exception:
+                        pass
+
+            def _extract_media_from_gateway_html(html_text: str, base_u: str) -> str:
+                cleaned = html_mod.unescape(html_text)
+                for m_u in re.findall(r'https?://[^\s"\'<>]+(?:\.mp4|\.m3u8)[^\s"\'<>]*', cleaned, re.IGNORECASE):
+                    if "deleted.html" not in m_u.lower():
+                        return m_u
+                return self._extract_m3u8_from_html(cleaned, base_url=base_u)
+
+            for raw_cand in candidate_links[:6]:
+                cand_full = urljoin(watch_url, raw_cand)
+                c_low = cand_full.lower()
+
+                # A) Native Arabseed / MySeed direct MP4 player (vids.php -> player-gateway.php)
+                if "vids.php" in c_low or "player-gateway.php" in c_low or "myseed.tv" in c_low:
+                    try:
+                        rv = s.get(safe_url(cand_full), headers={"Referer": watch_url}, timeout=10, allow_redirects=True)
+                        if rv.status_code != 200:
+                            continue
+                        gw_url = rv.url
+                        gw_html = rv.text
+                        m_ifr = re.search(r'<iframe[^>]+src=["\']([^"\']+)["\']', gw_html, re.IGNORECASE)
+                        if m_ifr:
+                            gw_target = urljoin(gw_url, html_mod.unescape(m_ifr.group(1)))
+                            rg = s.get(safe_url(gw_target), headers={"Referer": home_url}, timeout=10, allow_redirects=True)
+                            if rg.status_code == 200:
+                                gw_url = rg.url
+                                gw_html = rg.text
+                        media_url = _extract_media_from_gateway_html(gw_html, gw_url)
+                        if media_url:
+                            gp = urlparse(gw_url)
+                            gw_ref = f"{gp.scheme}://{gp.netloc}/"
+                            try:
+                                ck = dict(s.cookies)
+                            except Exception:
+                                ck = {c.name: c.value for c in s.cookies}
+                            if self._is_stream_reachable(media_url, referer=gw_ref, cookies=ck):
+                                print(f"DEBUG: MySeed/Arabseed fast HTTP resolved: {media_url}")
+                                return media_url, ck, gw_ref
+                    except Exception as gw_err:
+                        print(f"DEBUG: MySeed gateway resolution warning: {gw_err}")
+                    continue
+
+                # B) Base64 embed wrapper (e.g. https://m.myseed.pics/vid/?id=aHR0cHM6...)
+                real_embed = cand_full
+                embed_ref = watch_url
+                if "/vid/" in c_low and "id=" in c_low:
+                    try:
+                        qs_id = (parse_qs(urlparse(cand_full).query).get("id") or [""])[0]
+                        if qs_id:
+                            pad = "=" * ((4 - len(qs_id) % 4) % 4)
+                            dec = base64.urlsafe_b64decode(qs_id + pad).decode("utf-8", "ignore").strip()
+                            if dec.startswith("http"):
+                                real_embed = dec
+                                ep = urlparse(cand_full)
+                                embed_ref = f"{ep.scheme}://{ep.netloc}/"
+                    except Exception:
+                        pass
+
+                res_url, ck, ref = self._resolve_any_server_via_http(real_embed, referer=embed_ref)
+                if res_url and self._is_stream_reachable(res_url, referer=ref, cookies=ck):
+                    print(f"DEBUG: MySeed/Arabseed mirror HTTP resolved via {real_embed}: {res_url}")
+                    return res_url, ck, ref
+        except Exception as e:
+            print(f"DEBUG: _resolve_arabseed_via_http error: {e}")
         return None, {}, None
 
     def _resolve_shahied_via_http(self, url: str) -> tuple:
@@ -904,6 +1070,16 @@ class ResolverService:
                     return res_url, ck, ref
                 if getattr(self, "_shahied_no_servers", False):
                     return None, {}, None
+
+            # Fast HTTP-only path for MySeed / Arabseed (myseed.sbs / asd.ink)
+            if any(x in u_lower for x in ("myseed", "arabseed", "asd.ink", "asd.homes")):
+                res_url, ck, ref = self._resolve_arabseed_via_http(url)
+                if res_url == "UPSTREAM_ERROR":
+                    return None, {}, None
+                if res_url:
+                    self.cache[cache_key] = (res_url, ck, ref, time.time())
+                    self.cache[url] = (res_url, ck, ref, time.time())
+                    return res_url, ck, ref
                 
             print(f"DEBUG: Resolver CACHE MISS (bypass={bypass_cache}), starting Playwright for {url}")
             
@@ -1912,31 +2088,36 @@ class ResolverService:
                     
                     elif is_arabseed:
                         watch_url = url if "/watch" in url else url.rstrip('/') + '/watch/'
-                        print(f"DEBUG: Arabseed/asd.ink flow. Navigating to watch page: {watch_url}")
+                        print(f"DEBUG: Arabseed/MySeed Playwright flow. Navigating to watch page: {watch_url}")
                         try:
                             page.goto(watch_url, timeout=25000, wait_until="domcontentloaded")
-                            page.wait_for_timeout(3000)
-                            
-                            # Click play to trigger video stream
-                            print("DEBUG: Arabseed clicking play...")
-                            page.mouse.click(640, 360)
-                            page.wait_for_timeout(3000)
-                            
-                            page.evaluate("""() => {
-                                const btns = [...document.querySelectorAll('button, a, div, span, video')];
-                                const playBtn = btns.find(el => {
-                                    const txt = (el.innerText || "").toLowerCase();
-                                    const cls = (el.className || "").toLowerCase();
-                                    return txt.includes("play") || cls.includes("play") || cls.includes("jw-video");
-                                });
-                                if (playBtn) playBtn.click();
+                            page.wait_for_timeout(2500)
+
+                            # Extract direct vids.php or embed iframe from DOM first
+                            dom_server = page.evaluate("""() => {
+                                const li = document.querySelector('.servers__list li[data-link*="vids.php"], .servers__list li[data-link]');
+                                if (li) return li.getAttribute('data-link');
+                                const ifr = document.querySelector('#asPlayerFrame iframe, .player__iframe iframe');
+                                return ifr ? (ifr.getAttribute('src') || ifr.src) : null;
                             }""")
-                            
-                            # Wait up to 10 seconds for real video response to trigger
-                            for _ in range(10):
+                            if dom_server:
+                                from urllib.parse import urljoin
+                                full_srv = urljoin(page.url, dom_server)
+                                page.goto(full_srv, referer=watch_url, timeout=20000, wait_until="domcontentloaded")
+                                page.wait_for_timeout(2000)
+                                gw_src = page.evaluate("""() => {
+                                    const ifr = document.querySelector('iframe[src*="player-gateway"], iframe[src]');
+                                    return ifr ? ifr.src : null;
+                                }""")
+                                if gw_src:
+                                    wp_p = urlparse(watch_url)
+                                    page.goto(gw_src, referer=f"{wp_p.scheme}://{wp_p.netloc}/", timeout=20000, wait_until="domcontentloaded")
+                                    page.wait_for_timeout(2000)
+                                if not resolved_url:
+                                    resolved_url = scan_html_for_sources(page.content())
                                 if resolved_url:
-                                    break
-                                page.wait_for_timeout(1000)
+                                    gp_p = urlparse(page.url)
+                                    iframe_referer = f"{gp_p.scheme}://{gp_p.netloc}/"
                         except Exception as ar_err:
                             print(f"DEBUG: Arabseed resolution error: {ar_err}")
                             
